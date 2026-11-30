@@ -103,7 +103,7 @@ One `.xlsx` per study in `<study>/scripts/spatial_stats/` (e.g. `my_study.xlsx`)
 | `samples` | `sample`, `bio_id`, `condition`, `sex` (+ `status`) | design and biological IDs (was `sample_metadata.csv`) |
 | `features` | `Feature`, `Display_name`, `Group`, ... | metabolite names, groups and order (was `feature_metadata.csv`) |
 | `cells` | `Cell_type`, `Lineage` (+ `Notes`) | cell-type groups (was `cell_metadata.csv`) |
-| `pairs` | `dataset`, `feature`, `partner`, `partner_type`, `map`, `show` | `dataset` is the results-folder name (e.g. `run_a`; blank = all). `map` yes/no: compute the LISA map; when every row of one partner type says yes, all pairs of that type are mapped. `show` yes: always show the map in the report. |
+| `pairs` | `dataset`, `feature`, `partner`, `partner_type`, `map`, `show` | `dataset` is the results-folder name (e.g. `run_a`; blank = all). `map` yes/no: compute the LISA map; when every row of one partner type says yes, all pairs of that type are mapped. `show` yes: always show the map in the report, and the pair in "Across tile sizes". |
 
 Other sheets (README, notes) are ignored. Each run keeps what it used: processing writes the pair lists into `pipeline_config_used.yaml`; a stats report copies the sheets as CSVs into its report folder (`study_workbook/`). Settings that are not tables stay in the YAMLs.
 

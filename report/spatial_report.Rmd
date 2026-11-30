@@ -362,7 +362,8 @@ plot_triangle <- function(d, title, lims, name) {
   ggplot(sym, aes(a, b, fill = val)) +
     geom_tile(colour = "white", linewidth = 0.4) +
     geom_text(aes(label = sig_stars(q)), size = 2, vjust = 0.8, colour = INK2) +
-    fill_div(lims, name) + coord_fixed() + theme_hm() + labs(title = title)
+    fill_div(lims, name) + coord_fixed() + theme_hm() + labs(title = title) +
+    theme(plot.margin = margin(5, 10, 14, 5))
 }
 plot_feature_hm <- function(d, title, lims, name) {
   d <- d %>% mutate(met = feat_label(x_var), feat = feat_label(y_var),
@@ -377,23 +378,37 @@ plot_feature_hm <- function(d, title, lims, name) {
     geom_tile(colour = "white", linewidth = 0.4) +
     geom_text(aes(label = stars), size = 2, vjust = 0.8, colour = INK2) +
     fill_div(lims, name) + theme_hm() + labs(title = title)
-  if (!GROUPED) return(p + coord_fixed())
+  if (!GROUPED) return(p + coord_fixed() + theme(plot.margin = margin(5, 10, 14, 5)))
   # facets cannot use coord_fixed, so keep tiles near-square by padding the right side;
-  # with few columns the figure itself is drawn narrower instead (emit_measure)
-  pad <- if (n_distinct(d$feat) <= 6) 0 else max(0, 12 - 4.8 - n_distinct(d$feat) * 0.3)
-  facet_groups(p) + theme(plot.margin = margin(5, pad * 72, 5, 5))
+  # with few columns the figure itself is drawn narrower instead (emit_measure).
+  # The bottom margin keeps long rotated names inside the figure.
+  pad <- if (n_distinct(d$feat) <= 6) 0.1 else max(0.1, 12 - 4.8 - n_distinct(d$feat) * 0.3)
+  facet_groups(p) + theme(plot.margin = margin(5, pad * 72, 14, 5))
 }
 
 # ---- results grouped into tabs: list(label -> data.frame(x_var, y_var, val, q)) ----
+# Condition tabs: the mean of each section's own correlation, so every animal counts once and
+# differences between animals cannot create a correlation. Pooled units only where a single section
+# has no correlation of its own (stats.level: patient - one section has too few units).
 corr_tabs <- function(df) {
   if (is.null(df)) return(list())
   df <- distinct(df, sample_set, x_var, y_var, .keep_all = TRUE)
-  lab <- setNames(set_label(unique(df$sample_set)), unique(df$sample_set))
-  df$label <- unname(lab[df$sample_set]); df$val <- df$stat
+  df$label <- set_label(df$sample_set); df$val <- df$stat
   df$q <- if ("q_p" %in% names(df)) coalesce(df$q_p, df$p) else df$p
-  labs <- unique(df$label); pooled <- labs[str_detect(labs, "pooled")]
-  labs <- c(sort(pooled), sort(setdiff(labs, pooled)))
-  setNames(lapply(labs, function(l) df[df$label == l, ]), labs)
+  single <- df[df$sample_set %in% SAMPLES, , drop = FALSE]
+  out <- list()
+  if (MULTI) for (cn in COND_LEVELS) {
+    ss <- names(COND)[COND == cn]
+    if (length(ss) > 1 && all(ss %in% single$sample_set)) {
+      out[[sprintf("%s (mean of %d)", cn, length(ss))]] <- single %>% filter(sample_set %in% ss) %>%
+        group_by(x_var, y_var) %>% summarise(val = mean(val, na.rm = TRUE), q = NA_real_, .groups = "drop")
+    } else {
+      pooled <- df[df$label == paste0(cn, " (pooled)"), , drop = FALSE]
+      if (nrow(pooled)) out[[paste0(cn, " (pooled)")]] <- pooled
+    }
+  }
+  for (s in SAMPLES) { d <- single[single$sample_set == s, , drop = FALSE]; if (nrow(d)) out[[s]] <- d }
+  out
 }
 moran_tabs <- function(ps, comb) {
   out <- list()
@@ -433,23 +448,43 @@ PARTNERS <- Filter(Negate(is.null), list(
   list(key = "gene", sub = "met_gene", label = "Met × Gene", keep = function(y) rep(TRUE, length(y)))
 ))
 
+# With two conditions, a tab with the change (treatment - control) follows the condition tabs
+delta_tab_name <- function() if (TWO_COND) sprintf("Δ %s − %s", TRT_COND, REF_COND) else NA_character_
+add_delta_tab <- function(tabs) {
+  if (!TWO_COND) return(tabs)
+  DELTA_TAB <- delta_tab_name()
+  nm <- names(tabs)
+  a <- nm[startsWith(nm, paste0(REF_COND, " ("))][1]; b <- nm[startsWith(nm, paste0(TRT_COND, " ("))][1]
+  if (is.na(a) || is.na(b)) return(tabs)
+  d <- inner_join(select(tabs[[a]], x_var, y_var, va = val), select(tabs[[b]], x_var, y_var, vb = val),
+                  by = c("x_var", "y_var")) %>% transmute(x_var, y_var, val = vb - va, q = NA_real_)
+  if (!nrow(d)) return(tabs)
+  pos <- max(match(c(a, b), nm))
+  c(tabs[seq_len(pos)], setNames(list(d), DELTA_TAB), tabs[-seq_len(pos)])
+}
 emit_measure <- function(get_tabs, num, measure, legend) {
   i <- 0
   for (pt in PARTNERS) {
     tabs <- lapply(get_tabs(pt$key), function(d) d[pt$keep(d$y_var), , drop = FALSE])
     tabs <- tabs[vapply(tabs, nrow, integer(1)) > 0]
     if (length(tabs) == 0) next
+    tabs <- add_delta_tab(tabs)
+    dl <- delta_tab_name()
     i <- i + 1
     cat(sprintf("\n\n## %d.%d %s {.tabset}\n\n", num, i, pt$label))
-    lims <- lims_sym(unlist(lapply(tabs, `[[`, "val")))
+    lims <- lims_sym(unlist(lapply(tabs[!(names(tabs) %in% dl)], `[[`, "val")))
     for (l in names(tabs)) {
+      isd <- identical(l, dl)
+      lm <- if (isd) lims_sym(tabs[[l]]$val) else lims; lg <- if (isd) paste("Δ", legend) else legend
       cat(sprintf("\n\n### %s\n\n", l))
       ttl <- paste(measure, "|", pt$label, "|", l)
-      if (isTRUE(pt$tri) && !grepl("Moran", measure, ignore.case = TRUE)) print(plot_triangle(tabs[[l]], ttl, lims, legend))
+      if (isTRUE(pt$tri) && !grepl("Moran", measure, ignore.case = TRUE)) print(plot_triangle(tabs[[l]], ttl, lm, lg))
       else {
-        hm <- plot_feature_hm(tabs[[l]], ttl, lims, legend)
         nf <- n_distinct(tabs[[l]]$y_var)
-        if (nf <= 6) print_sized(grouped_grob(hm), 5.4 + 1.1 * nf, HM_H) else print_grouped(hm)
+        w_fig <- 5.4 + 1.1 * nf                           # narrow heatmaps: wrap the title to the figure
+        hm <- plot_feature_hm(tabs[[l]], if (nf <= 6) str_wrap(ttl, max(28, floor((w_fig - 2.6) * 8))) else ttl,
+                              lm, lg)
+        if (nf <= 6) print_sized(grouped_grob(hm), w_fig, HM_H) else print_grouped(hm)
       }
       cat("\n\n")
     }
@@ -631,12 +666,15 @@ delta_columns <- function(w, A, B = NA_character_, fill_name, sym = "", pts = NU
   # coloured pathway blocks as a panel of their own, so they line up with the rows
   gpanel <- NULL
   if (groups && GROUPED) {
+    # long single words (e.g. "Lysophospholipid") cannot wrap: shrink them so they stay in the block
     gl <- w %>% count(grp) %>% mutate(y = (n + 1) / 2,
-                                      ink = ifelse(GROUP_COLS[as.character(grp)] %in% c("#eda100", NEUTRAL), INK, "white"))
+                                      ink = ifelse(GROUP_COLS[as.character(grp)] %in% c("#eda100", NEUTRAL), INK, "white"),
+                                      word = vapply(strsplit(as.character(grp), "[ |]+"), function(x) max(nchar(x), 1), numeric(1)),
+                                      sz = pmin(3.3, 3.3 * 9 / word))
     gpanel <- ggplot(w, aes(0.5, lab)) + geom_blank() +
       geom_rect(data = gl, aes(xmin = 0, xmax = 1, ymin = 0.5, ymax = n + 0.5, fill = grp), inherit.aes = FALSE) +
-      geom_text(data = gl, aes(x = 0.5, y = y, label = str_wrap(as.character(grp), 8), colour = ink),
-                inherit.aes = FALSE, fontface = "bold", size = 3.3, lineheight = 0.9) +
+      geom_text(data = gl, aes(x = 0.5, y = y, label = str_wrap(as.character(grp), 8), colour = ink, size = sz),
+                inherit.aes = FALSE, fontface = "bold", lineheight = 0.9) + scale_size_identity() +
       scale_fill_manual(values = GROUP_COLS, guide = "none") + scale_colour_identity() +
       scale_x_continuous(expand = c(0, 0)) +
       facet_grid(grp ~ ., scales = "free_y", space = "free_y") +
@@ -648,7 +686,6 @@ delta_columns <- function(w, A, B = NA_character_, fill_name, sym = "", pts = NU
     p <- if (is.null(gpanel)) pA else gpanel + pA + plot_layout(widths = c(0.35, 1), guides = "collect")
     return(list(plot = p, w = w, B = NA_character_))
   }
-  top <- w %>% filter(is.finite(dr)) %>% arrange(desc(abs(dr))) %>% slice_head(n = 2) %>% pull(lab) %>% as.character()
   xm <- max(abs(c(w$dr, if (!is.null(pts)) pts$d)), 0.05, na.rm = TRUE) * 1.15
   pD <- ggplot(w, aes(dr, lab)) +
     geom_vline(xintercept = 0, colour = MUTED, linetype = "dashed", linewidth = 0.4)
@@ -658,11 +695,9 @@ delta_columns <- function(w, A, B = NA_character_, fill_name, sym = "", pts = NU
     pD <- pD + geom_point(data = pts, aes(d, lab, shape = patient), colour = INK2, alpha = 0.65, size = 1.7) +
       scale_shape_manual(values = PAT_SHAPES, name = NULL)
   }
+  # one style for every item: highlights are left to the reader (e.g. in presentations)
   pD <- pD +
-    geom_point(aes(colour = ifelse(as.character(lab) %in% top, ifelse(dr > 0, "up", "down"), "other"),
-                   size = as.character(lab) %in% top), show.legend = FALSE) +
-    scale_colour_manual(values = c(up = DIV_HI, down = DIV_LO, other = INK)) +
-    scale_size_manual(values = c(`TRUE` = 3.6, `FALSE` = 1.8)) +
+    geom_point(colour = INK, size = 2.2) +
     (if (ratio) scale_x_continuous(limits = c(-xm, xm), breaks = pretty(c(-xm, xm), 4), labels = lab_ratio2) else
        scale_x_continuous(limits = c(-xm, xm))) +
     theme_report(11) + theme(axis.title = element_blank(), panel.grid.major.y = element_blank(),
@@ -1859,8 +1894,8 @@ if (!is.null(reg) && TWO_COND) {
 AC_MEASURES <- unlist(get_opt(cfg, "anatomical_corr.measures", list("spearman", "pearson", "moran")))
 AC_LAB <- c(spearman = "Spearman ρ", pearson = "Pearson r", moran = "Bivariate Moran's I")
 AC_SYM <- c(spearman = "ρ", pearson = "r", moran = "I")
-# metabolite x ROI values per condition: pooled pixel sets when the pipeline wrote them
-# (Spearman / Pearson), otherwise the mean over the condition's sections (always for Moran)
+# metabolite x ROI values per condition: the mean over the condition's sections (each animal counts
+# once); pooled units only where single sections have no value of their own (stats.level: patient)
 ac_load <- function(meas) {
   if (meas %in% c("spearman", "pearson")) {
     sr <- stat_table(meas, "roi")
@@ -1879,12 +1914,14 @@ ac_load <- function(meas) {
     key <- "sample"
   }
   map_dfr(COND_LEVELS, function(cn) {
-    pooled <- filter(sr, set == paste0(cn, " (pooled)"))
-    if (nrow(pooled)) return(transmute(pooled, x_var, y_var, cond = cn, rho = val, q))
     ss <- names(COND)[COND == cn]
-    sr %>% filter(.data[[key]] %in% ss) %>% group_by(x_var, y_var) %>%
-      summarise(rho = mean(val, na.rm = TRUE), q = if (length(ss) == 1) first(q) else NA_real_,
-                .groups = "drop") %>% mutate(cond = cn)
+    one <- sr %>% filter(.data[[key]] %in% ss)
+    if (n_distinct(one[[key]]) == length(ss))
+      return(one %>% group_by(x_var, y_var) %>%
+               summarise(rho = mean(val, na.rm = TRUE), q = if (length(ss) == 1) first(q) else NA_real_,
+                         .groups = "drop") %>% mutate(cond = cn))
+    pooled <- filter(sr, set == paste0(cn, " (pooled)"))
+    if (nrow(pooled)) transmute(pooled, x_var, y_var, cond = cn, rho = val, q) else NULL
   })
 }
 e_plot <- function(dd, meas) {
@@ -1905,10 +1942,11 @@ cat(sprintf("\n\n---\n\n# %d. Correlation with anatomical features {.tabset}\n\n
 cat(paste0(
   "*Each metabolite against each anatomical feature, per condition: ", paste(AC_LAB[AC_MEASURES], collapse = ", "),
   " (`anatomical_corr.measures`). Spearman and Pearson across ", UNIT_DESC,
-  if (MULTI) ", a condition's sections pooled" else "", "; bivariate Moran's I per pixel",
+  if (MULTI) (if (STATS_LEVEL == "patient") ", a condition's sections pooled" else ", averaged over a condition's sections") else "",
+  "; bivariate Moran's I per pixel",
   if (MULTI) ", averaged over sections" else "", ". ",
   if (length(COND_LEVELS) >= 2) paste0("Middle: change, ", COND_LEVELS[2], " − ", COND_LEVELS[1],
-    " (two largest highlighted; descriptive). ") else "",
+    " (descriptive). ") else "",
   "Rows grouped by ", GROUP_BY, ", ordered by the ", COND_LEVELS[1], " value.*\n\n"))
 n_units <- if (STATS_LEVEL == "patient") sprintf(" (about %d per condition)",
   round(length(SAMPLES) / max(1, length(COND_LEVELS)) * (length(ROI_TYPES) + 1))) else ""
@@ -1948,7 +1986,7 @@ if (k == 0) cat("\n\n_No metabolite x ROI results found for the measures listed 
 
 # `r sec('spearman')`. Spearman correlations {.tabset}
 
-*Rank correlation across `r UNIT_DESC` (`stats.level`). Pooled tabs: all sections of a condition.*
+*Rank correlation across `r UNIT_DESC` (`stats.level`). Condition tabs: mean of each section's own value`r if (STATS_LEVEL == 'patient') ' (sections pooled at stats.level: patient, where one section has too few units)' else ''`.`r if (TWO_COND) paste0(' Δ tab: ', TRT_COND, ' − ', REF_COND, '.') else ''`*
 
 ```{r spearman, results='asis', fig.width=12, fig.height=HM_H}
 emit_measure(function(k) corr_tabs(stat_table("spearman", k)),
@@ -1959,7 +1997,7 @@ emit_measure(function(k) corr_tabs(stat_table("spearman", k)),
 
 # `r sec('pearson')`. Pearson correlations {.tabset}
 
-*Linear correlation across `r UNIT_DESC`; a few very bright units weigh more than in Spearman.*
+*Linear correlation across `r UNIT_DESC`; a few very bright units weigh more than in Spearman.`r if (TWO_COND) paste0(' Δ tab: ', TRT_COND, ' − ', REF_COND, '.') else ''`*
 
 ```{r pearson, results='asis', fig.width=12, fig.height=HM_H}
 emit_measure(function(k) corr_tabs(stat_table("pearson", k)),
@@ -1972,7 +2010,7 @@ emit_measure(function(k) corr_tabs(stat_table("pearson", k)),
 
 *Co-location: X high where Y is high **in the surrounding pixels**, `I = mean over pixels of
 ( z_X × z̄_Y )` (`z̄_Y` = mean standardised Y of the neighbours). Rewards shared regions, not
-pixel-by-pixel agreement. Combined = size-weighted mean across sections (Stouffer q). Always per pixel.*
+pixel-by-pixel agreement. Combined = size-weighted mean across sections (Stouffer q). Always per pixel.`r if (TWO_COND) paste0(' Δ tab: ', TRT_COND, ' − ', REF_COND, '.') else ''`*
 
 ```{r moran-bv, results='asis', fig.width=12, fig.height=HM_H}
 emit_measure(function(k) moran_tabs(read_out(sprintf("moran_bivariate_desi_vs_%s_per_sample.csv", k)),
@@ -1985,6 +2023,24 @@ emit_measure(function(k) moran_tabs(read_out(sprintf("moran_bivariate_desi_vs_%s
 # `r sec('tiles')`. Correlations on tiles {.tabset}
 
 ```{r tiles-data, include=FALSE}
+# Cell-type lineages (cell_levels.metadata, group_by) order and group cell types in sections 9, 11 and
+# "Metabolites by cell type"
+CL_BY   <- get_opt(cfg, "cell_levels.group_by", "Lineage")
+cl_meta <- local({
+  p <- abs_path(get_opt(cfg, "cell_levels.metadata", NULL))
+  if (is.null(p) || !file.exists(p)) return(NULL)
+  d <- data.table::fread(p, data.table = FALSE, encoding = "UTF-8", colClasses = "character")
+  names(d) <- trimws(names(d)); d[] <- lapply(d, trimws)
+  if (all(c("Cell_type", CL_BY) %in% names(d))) d else NULL
+})
+lin_map <- if (is.null(cl_meta)) character(0) else setNames(cl_meta[[CL_BY]], cl_meta$Cell_type)
+lin_map <- lin_map[!is.na(lin_map) & nzchar(lin_map)]
+lineage_of <- function(ct) { l <- unname(lin_map[as.character(ct)]); ifelse(is.na(l), "other", l) }
+LIN_LEVELS <- unique(c(intersect(unique(unname(lin_map)), lineage_of(CELL_TYPES)),
+                       if (any(lineage_of(CELL_TYPES) == "other")) "other"))
+CL_LIN <- length(lin_map) > 0
+CT_ORDER <- CELL_TYPES[order(match(lineage_of(CELL_TYPES), LIN_LEVELS),
+                             match(CELL_TYPES, names(lin_map)), CELL_TYPES)]
 # Tile sizes: tiles.size_um (µm, one or several) wins over tiles.size (DESI pixels, one or several)
 TS_UM <- unlist(get_opt(cfg, "tiles.size_um", NULL))
 TILE_SIZES <- sort(unique(if (length(TS_UM)) pmax(1L, as.integer(round(as.numeric(TS_UM) / PX_UM))) else
@@ -2028,77 +2084,134 @@ tile_cor <- function(tl, ss, kind, method) {
                             use = "pairwise.complete.obs", method = method))
   list(r = r, n = sum(keep))
 }
+# condition value = the mean of each section's own correlation (each animal counts once)
+tile_cor_mean <- function(tl, ss, kind, method) {
+  per <- Filter(Negate(is.null), lapply(ss, function(s) tile_cor(tl, s, kind, method)))
+  if (!length(per)) return(NULL)
+  if (length(per) == 1) return(c(per[[1]], k = 1))
+  arr <- simplify2array(lapply(per, `[[`, "r"))
+  r <- apply(arr, c(1, 2), function(v) if (all(is.na(v))) NA_real_ else mean(v, na.rm = TRUE))
+  list(r = r, n = sum(vapply(per, function(x) x$n, numeric(1))), k = length(per))
+}
 TILE_KINDS <- c(cell = "cell-type share", gene = "gene expression", roi = "ROI cover")
 TILE_SETS <- if (MULTI && length(COND_LEVELS) > 1) lapply(setNames(COND_LEVELS, COND_LEVELS), function(cn) names(COND)[COND == cn]) else
              if (MULTI) list(`All sections` = SAMPLES) else setNames(list(SAMPLES), SAMPLES[1])
 TILE_W <- 13
 ```
 
-*Correlation across square tiles of `r paste0(tile_lab(TILE_SIZES), collapse = ", ")`, all tiles of a
-condition together. Per tile: mean metabolite signal against the **share** of each cell type (tiles with
+*Correlation across square tiles of `r paste0(tile_lab(TILE_SIZES), collapse = ", ")` within each section,
+averaged over a condition's sections (each animal counts once). Per tile: mean metabolite signal against the **share** of each cell type (tiles with
 ≥ `r MIN_CELLS` cells), mean gene expression, or the fraction covered by each ROI type. Red = the
-metabolite is higher where the partner is more common.`r if (MULTI_TILE) " Small tiles show local links, large tiles shared regions; the last subsection compares the sizes." else ""` Descriptive; no tests.*
+metabolite is higher where the partner is more common.`r if (MULTI_TILE) " Small tiles show local links, large tiles shared regions; the last two subsections compare the sizes." else ""``r if (TWO_COND) paste0(' Δ tab: ', TRT_COND, ' − ', REF_COND, '.') else ''` Descriptive; no tests.*
 
 ```{r tiles, results='asis', fig.width=TILE_W, fig.height=HM_H}
+# Workbook pairs marked "show" (lisa.include) that belong to one kind of tile partner
+tile_include <- function(kind) {
+  out <- lapply(LISA_INCLUDE_CFG %||% list(), function(p) {
+    p <- as.character(unlist(p))
+    if (length(p) < 2) return(NULL)
+    for (q in list(p[1:2], p[2:1])) {
+      if (!q[1] %in% MET_COLS) next
+      b <- q[2]
+      f <- if (kind == "cell" && startsWith(b, CELL_PREFIX)) sub(paste0(CELL_SFX, "$"), "", substring(b, nchar(CELL_PREFIX) + 1)) else
+           if (kind == "gene" && startsWith(b, GENE_PREFIX)) feat_label(b) else
+           if (kind == "roi" && startsWith(b, ROI_PREFIX)) tolower(sub(paste0(ROI_SFX, "$"), "", substring(b, nchar(ROI_PREFIX) + 1))) else NA
+      if (!is.na(f)) return(tibble(met = q[1], feat = f))
+    }
+    NULL
+  })
+  out <- bind_rows(out)
+  if (!nrow(out)) tibble(met = character(0), feat = character(0)) else distinct(out)
+}
+tile_df <- function(r) setNames(as.data.frame(as.table(r), stringsAsFactors = FALSE), c("met", "feat", "val"))
 if (is.null(tiles_by)) {
   cat("No pixel table.\n\n")
 } else {
-  i <- 0; across <- list()
+  i <- 0; across <- list(); across_sec <- list()
+  TWO_SETS <- TWO_COND && all(c(REF_COND, TRT_COND) %in% names(TILE_SETS))
+  dl <- delta_tab_name()
   for (kind in names(TILE_KINDS)) {
     if (is.null(tiles_by[[1]][[1]][[kind]])) next
     res <- list()                                   # tile size -> "method|set" -> correlations
-    for (sz in names(tiles_by)) for (meth in c("spearman", "pearson")) for (set in names(TILE_SETS)) {
-      tc <- tile_cor(tiles_by[[sz]], TILE_SETS[[set]], kind, meth)
-      if (!is.null(tc)) res[[sz]][[paste(meth, set, sep = "|")]] <- c(tc, method = meth, set = set)
+    for (sz in names(tiles_by)) for (meth in c("spearman", "pearson")) {
+      for (set in names(TILE_SETS)) {
+        tc <- tile_cor_mean(tiles_by[[sz]], TILE_SETS[[set]], kind, meth)
+        if (!is.null(tc)) res[[sz]][[paste(meth, set, sep = "|")]] <- c(tc, method = meth, set = set, delta = FALSE)
+      }
+      ka <- paste(meth, REF_COND, sep = "|"); kb <- paste(meth, TRT_COND, sep = "|")
+      if (TWO_SETS && !is.null(res[[sz]][[ka]]) && !is.null(res[[sz]][[kb]]))    # treatment - control
+        res[[sz]][[paste(meth, "delta", sep = "|")]] <- list(r = res[[sz]][[kb]]$r - res[[sz]][[ka]]$r, n = NA,
+                                                           method = meth, set = dl, delta = TRUE)
     }
     if (!length(res)) next
     i <- i + 1
     cat(sprintf("\n\n## %d.%d Metabolite × %s {.tabset}\n\n", sec("tiles"), i, TILE_KINDS[[kind]]))
-    lim <- lims_sym(c(unlist(lapply(res, function(r) lapply(r, `[[`, "r"))), 0.3))
+    lim <- lims_sym(c(unlist(lapply(res, function(r) lapply(Filter(function(x) !isTRUE(x$delta), r), `[[`, "r"))), 0.3))
     for (sz in names(res)) {
       tp <- TILE_SIZES[match(sz, tile_lab(TILE_SIZES))]
       if (MULTI_TILE) cat(sprintf("\n\n### %s tiles {.tabset}\n\n", sz))
+      ref_r <- res[[sz]][[1]]$r                     # gene columns in one clustered order for all tabs of a size
       for (k in names(res[[sz]])) {
-        rr <- res[[sz]][[k]]
-        d <- as.data.frame(as.table(rr$r), stringsAsFactors = FALSE); names(d) <- c("met", "feat", "val")
-        col_ord <- if (kind == "cell") names(sort(colMeans(do.call(rbind, lapply(TILE_SETS[[rr$set]],
+        rr <- res[[sz]][[k]]; isd <- isTRUE(rr$delta)
+        d <- tile_df(rr$r)
+        ord_sets <- if (isd) unlist(TILE_SETS[c(REF_COND, TRT_COND)]) else TILE_SETS[[rr$set]]
+        col_ord <- if (kind == "cell") names(sort(colMeans(do.call(rbind, lapply(ord_sets,
                      function(s) tiles_by[[sz]][[s]]$cell)), na.rm = TRUE), decreasing = TRUE)) else
-                   if (kind == "roi") ROI_TYPES else hc_order(t(rr$r))
+                   if (kind == "roi") ROI_TYPES else hc_order(t(ref_r))
         d <- d %>% mutate(lab = factor(feat_label(met), levels = rev(ord_labels(unique(feat_label(met))))),
                           grp = group_factor(met), feat = factor(feat, levels = col_ord))
         mlab <- if (rr$method == "spearman") "Spearman ρ" else "Pearson r"
+        show_num <- nlevels(d$feat) <= 26                  # wider heatmaps: values would overlap
+        sub <- c(if (length(TILE_SETS) > 1 || MULTI) rr$set, if (!show_num) "values not printed: too many columns")
         p <- ggplot(d, aes(feat, lab, fill = val)) +
           geom_tile(colour = "white", linewidth = 0.5) +
-          geom_text(aes(label = ifelse(is.finite(val), sprintf("%+.2f", val), "")), size = 2.3, colour = INK) +
-          fill_div(lim, mlab) + scale_x_discrete(position = "top") + theme_hm() +
+          (if (show_num) geom_text(aes(label = ifelse(is.finite(val), sprintf("%+.2f", val), "")), size = 2.3, colour = INK)) +
+          fill_div(if (isd) lims_sym(c(d$val, 0.1)) else lim, paste0(if (isd) "Δ " else "", mlab)) +
+          scale_x_discrete(position = "top") + theme_hm() +
           theme(axis.text.x.top = element_text(angle = 90, hjust = 0, vjust = 0.5)) +
-          labs(title = sprintf("%s, metabolite vs %s (%s tiles of %s, %d×%d px)", mlab, TILE_KINDS[[kind]],
-                               format(rr$n, big.mark = ","), sz, tp, tp),
-               subtitle = if (length(TILE_SETS) > 1 || MULTI) rr$set else NULL)
+          labs(title = if (isd) sprintf("Δ %s (%s − %s), metabolite vs %s (tiles of %s, %d×%d px)", mlab, TRT_COND, REF_COND,
+                                        TILE_KINDS[[kind]], sz, tp, tp) else
+                 sprintf("%s, metabolite vs %s (%s tiles of %s, %d×%d px%s)", mlab, TILE_KINDS[[kind]],
+                         format(rr$n, big.mark = ","), sz, tp, tp,
+                         if (isTRUE(rr$k > 1)) sprintf("; mean of %d sections", rr$k) else ""),
+               subtitle = if (length(sub)) paste(sub, collapse = " | ") else NULL)
         cat(sprintf("\n\n%s %s%s\n\n", if (MULTI_TILE) "####" else "###", mlab,
-                    if (length(TILE_SETS) > 1) paste(" |", rr$set) else ""))
-        pad <- max(0, TILE_W - 5 - nlevels(d$feat) * 0.5)
+                    if (length(TILE_SETS) > 1 || isd) paste(" |", rr$set) else ""))
+        pad <- max(0.35, TILE_W - 5 - nlevels(d$feat) * 0.5)   # keeps the legend title inside the figure
         print_grouped(facet_groups(p) + theme(plot.margin = margin(5, pad * 72, 5, 5)))
         cat("\n\n")
       }
     }
-    if (MULTI_TILE) across[[kind]] <- bind_rows(lapply(names(res), function(sz) bind_rows(lapply(res[[sz]], function(rr)
-      if (rr$method != "spearman") NULL else as.data.frame(as.table(rr$r), stringsAsFactors = FALSE) %>%
-        setNames(c("met", "feat", "rho")) %>% mutate(set = rr$set, size = sz)))))
+    if (MULTI_TILE) {
+      across[[kind]] <- bind_rows(lapply(names(res), function(sz) bind_rows(lapply(res[[sz]], function(rr)
+        if (rr$method != "spearman" || isTRUE(rr$delta)) NULL else
+          tile_df(rr$r) %>% rename(rho = val) %>% mutate(set = rr$set, size = sz)))))
+      if (MULTI) across_sec[[kind]] <- bind_rows(lapply(names(tiles_by), function(sz) bind_rows(lapply(SAMPLES, function(s) {
+        tc <- tile_cor(tiles_by[[sz]], s, kind, "spearman")
+        if (is.null(tc)) NULL else tile_df(tc$r) %>% rename(rho = val) %>% mutate(sample = s, size = sz)
+      }))))
+    }
   }
   if (i == 0) cat("\n\n_Nothing to correlate on tiles in this run._\n\n")
   if (MULTI_TILE && length(across)) {
     cat(sprintf("\n\n## %d.%d Across tile sizes {.tabset}\n\n", sec("tiles"), i + 1))
-    cat("\n\n*The 16 pairs with the largest |Spearman ρ| at any size. Same ρ at every size = a local link; ρ growing with the tile = shared tissue regions.*\n\n")
+    cat(sprintf("\n\n*%s, plus pairs marked `show` in the study workbook. Same ρ at every size = a local link; ρ growing with the tile = shared tissue regions.*\n\n",
+                if (TWO_SETS) sprintf("The 16 pairs whose Spearman ρ differs most between %s and %s (at any size)", REF_COND, TRT_COND)
+                else "The 16 pairs with the largest |Spearman ρ| at any size"))
     size_cols <- setNames(grDevices::colorRampPalette(c("#c4c3bd", INK))(length(TILE_SIZES)), tile_lab(TILE_SIZES))
     size_shp  <- setNames(rep(c(16, 17, 15, 18, 8), length.out = length(TILE_SIZES)), tile_lab(TILE_SIZES))
     for (kind in names(across)) {
       d <- across[[kind]] %>% filter(is.finite(rho))
       if (!nrow(d)) next
-      top <- d %>% group_by(met, feat) %>% summarise(m = max(abs(rho)), .groups = "drop") %>%
-        slice_max(m, n = 16, with_ties = FALSE) %>% mutate(pair = paste(feat_label(met), "×", feat))
+      score <- if (TWO_SETS) d %>% filter(set %in% c(REF_COND, TRT_COND)) %>% select(met, feat, size, set, rho) %>%
+          pivot_wider(names_from = set, values_from = rho) %>% mutate(s = abs(.data[[TRT_COND]] - .data[[REF_COND]])) else
+          mutate(d, s = abs(rho))
+      top <- score %>% filter(is.finite(s)) %>% group_by(met, feat) %>% summarise(m = max(s), .groups = "drop") %>%
+        slice_max(m, n = 16, with_ties = FALSE)
+      top <- bind_rows(top, anti_join(tile_include(kind), top, by = c("met", "feat")) %>% mutate(m = -Inf)) %>%
+        semi_join(d, by = c("met", "feat")) %>% mutate(pair = paste(feat_label(met), "×", feat))
       d <- d %>% inner_join(top, by = c("met", "feat")) %>%
-        mutate(pair = factor(pair, levels = top$pair[order(top$m)]), size = factor(size, levels = tile_lab(TILE_SIZES)),
+        mutate(pair = factor(pair, levels = unique(top$pair[order(top$m)])), size = factor(size, levels = tile_lab(TILE_SIZES)),
                set = factor(set, levels = names(TILE_SETS)))
       xm <- max(abs(d$rho)) * 1.05
       p <- ggplot(d, aes(rho, pair)) +
@@ -2108,10 +2221,44 @@ if (is.null(tiles_by)) {
         facet_wrap(~set, nrow = 1) +
         scale_colour_manual(values = size_cols, name = "Tile") + scale_shape_manual(values = size_shp, name = "Tile") +
         scale_x_continuous(limits = c(-xm, xm)) + theme_report(11) +
-        theme(axis.title.y = element_blank(), panel.grid.major.y = element_blank()) +
+        theme(axis.title.y = element_blank(), panel.grid.major.y = element_blank(),
+              panel.spacing.x = unit(18, "pt")) +
         labs(x = "Spearman ρ across tiles", title = paste("Metabolite ×", TILE_KINDS[[kind]], "across tile sizes"))
       cat(sprintf("\n\n### %s\n\n", tools::toTitleCase(TILE_KINDS[[kind]])))
       print_sized(p, 11, 1.6 + 0.3 * nlevels(droplevels(d$pair)))
+    }
+    # One metabolite at a time, as in the distance profiles of section 1: rho against tile size,
+    # one small panel per partner; thick line = condition (sections pooled), thin = single sections
+    cat(sprintf("\n\n## %d.%d By metabolite across tile sizes {.tabset .tabset-dropdown}\n\n", sec("tiles"), i + 2))
+    cat(sprintf("\n\n*Choose a metabolite. Spearman ρ against tile size, one panel per partner: thick line = %s (mean of its sections)%s. Flat = the same link at every scale; rising with the tile = shared regions.*\n\n",
+                if (length(TILE_SETS) > 1) "condition" else "all tiles", if (MULTI) ", thin lines = single sections" else ""))
+    set_cols <- setNames(ifelse(names(TILE_SETS) %in% names(COND_COLS), COND_COLS[names(TILE_SETS)], INK), names(TILE_SETS))
+    allr <- bind_rows(lapply(names(across), function(kind) mutate(across[[kind]], kind = kind)))
+    for (m in intersect(MET_SORTED, unique(allr$met))) {
+      cat(sprintf("\n\n### %s\n\n", met_tab_label(m)))
+      for (kind in names(across)) {
+        d <- allr %>% filter(met == m, kind == !!kind, is.finite(rho))
+        if (!nrow(d)) next
+        feats <- if (kind == "cell") intersect(CT_ORDER, unique(d$feat)) else
+                 if (kind == "roi") intersect(ROI_TYPES, unique(d$feat)) else sort(unique(d$feat))
+        tidy <- function(x) x %>% mutate(size_um = TILE_SIZES[match(size, tile_lab(TILE_SIZES))] * PX_UM,
+                                         feat = factor(feat, levels = feats), set = factor(set, levels = names(TILE_SETS)))
+        d <- tidy(d)
+        ds <- if (is.null(across_sec[[kind]])) NULL else across_sec[[kind]] %>% filter(met == m, is.finite(rho)) %>%
+          mutate(set = if (length(TILE_SETS) > 1) unname(COND[sample]) else names(TILE_SETS)[1]) %>% tidy()
+        nc <- min(6, length(feats)); nr <- ceiling(length(feats) / nc)
+        p <- ggplot(d, aes(size_um, rho, colour = set, group = set)) +
+          geom_hline(yintercept = 0, colour = MUTED, linewidth = 0.4) +
+          (if (!is.null(ds) && nrow(ds)) geom_line(data = ds, aes(group = sample), linewidth = 0.4, alpha = 0.45)) +
+          geom_line(linewidth = 1) + geom_point(size = 1.8) +
+          facet_wrap(~feat, ncol = nc, labeller = labeller(feat = label_wrap_gen(18))) +
+          scale_x_log10(breaks = TILE_SIZES * PX_UM, labels = function(b) sprintf("%g", b)) +
+          scale_colour_manual(values = set_cols, name = NULL) +
+          theme_report(10) + theme(panel.grid.minor = element_blank()) +
+          labs(x = "tile size (µm)", y = "Spearman ρ", title = paste(feat_label(m), "×", TILE_KINDS[[kind]]))
+        print_sized(p, min(11, 2.4 + 1.5 * nc), 1.3 + 1.45 * nr)
+      }
+      cat("\n\n")
     }
   }
 }
@@ -2256,24 +2403,7 @@ if (i == 0) cat(sprintf(paste0(
 # `r sec('neighbourhoods')`. Hotspot neighbourhoods {.tabset}
 
 ```{r hs-data, include=FALSE}
-# cells (cell_px, CELL_TYPES) are loaded in the config chunk; their lineages (cell_levels.metadata)
-# group cell types here and in "Metabolites by cell type"
-CL_BY   <- get_opt(cfg, "cell_levels.group_by", "Lineage")
-cl_meta <- local({
-  p <- abs_path(get_opt(cfg, "cell_levels.metadata", NULL))
-  if (is.null(p) || !file.exists(p)) return(NULL)
-  d <- data.table::fread(p, data.table = FALSE, encoding = "UTF-8", colClasses = "character")
-  names(d) <- trimws(names(d)); d[] <- lapply(d, trimws)
-  if (all(c("Cell_type", CL_BY) %in% names(d))) d else NULL
-})
-lin_map <- if (is.null(cl_meta)) character(0) else setNames(cl_meta[[CL_BY]], cl_meta$Cell_type)
-lin_map <- lin_map[!is.na(lin_map) & nzchar(lin_map)]
-lineage_of <- function(ct) { l <- unname(lin_map[as.character(ct)]); ifelse(is.na(l), "other", l) }
-LIN_LEVELS <- unique(c(intersect(unique(unname(lin_map)), lineage_of(CELL_TYPES)),
-                       if (any(lineage_of(CELL_TYPES) == "other")) "other"))
-CL_LIN <- length(lin_map) > 0
-CT_ORDER <- CELL_TYPES[order(match(lineage_of(CELL_TYPES), LIN_LEVELS),
-                             match(CELL_TYPES, names(lin_map)), CELL_TYPES)]
+# cells (cell_px, CELL_TYPES) are loaded in the config chunk; their lineages are set in tiles-data
 # Distance rings around each hotspot (hotspot.rings_um): in the hotspot, then out from its edge
 RINGS_CFG <- unlist(get_opt(cfg, "hotspot.rings_um", NULL))
 RING_PX <- if (length(RINGS_CFG)) sort(unique(pmax(1L, as.integer(round(as.numeric(RINGS_CFG) / PX_UM))))) else integer(0)
@@ -2352,7 +2482,7 @@ feat_disp <- function(kind, f) if (kind == "gene") feat_label(f) else f
 
 *What surrounds each metabolite's hotspot (`r HS_DESC`) in each section: the hotspot plus a
 `r HS_R * PX_UM` µm rim. Number = % near the hotspot; top row = the same % over the whole section;
-colour = the difference in percentage points (red = enriched near the hotspot).*
+colour = the difference in percentage points (red = enriched near the hotspot).`r if (TWO_COND) paste0(' Δ tab: change of that difference, ', TRT_COND, ' − ', REF_COND, '.') else ''`*
 
 * **Cell types**: % of nearby cells of each type (`r if (CELL_SRC == "all") "every cell, in the pixel that contains it" else if (CELL_SRC == "radius") "only cells linked to a pixel by the radius rule" else "no cell data in this run"`).
 * **Genes**: % of nearby cell-containing pixels expressing the gene.
@@ -2361,32 +2491,55 @@ colour = the difference in percentage points (red = enriched near the hotspot).*
 *Example: airways are 6% of a section and hold 21% of a hotspot: tile 21, colour +15.*`r if (length(RING_LV)) paste0(" *The last subsection splits cells and genes by distance from the hotspot edge: ", paste(RING_LV[-1], collapse = ", "), ".*") else ""`
 
 ```{r hs-overview, results='asis', fig.width=13, fig.height=HM_H}
+hs_split <- function(d) {                    # whole-section row and hotspot rows of one tab
+  base <- d %>% filter(anchor == ".section") %>% select(feature, base = pct)
+  a <- d %>% filter(anchor != ".section") %>% inner_join(base, by = "feature") %>% mutate(diff = pct - base)
+  list(base = base, a = a)
+}
 emit_hs_overview <- function(kind, num) {
   tabs <- lapply(hs_tabs, function(d) filter(d, kind == !!kind))
   tabs <- tabs[vapply(tabs, nrow, integer(1)) > 0]
   if (!length(tabs)) return(invisible(FALSE))
+  dl <- delta_tab_name(); ra <- paste0(REF_COND, " (pooled)"); rb <- paste0(TRT_COND, " (pooled)")
+  if (TWO_COND && all(c(ra, rb) %in% names(tabs))) {          # change tab after the pooled conditions
+    pos <- max(match(c(ra, rb), names(tabs)))
+    tabs <- c(tabs[seq_len(pos)], setNames(list(tabs[[rb]]), dl), tabs[-seq_len(pos)])
+  }
   cat(sprintf("\n\n## %s %s near hotspots {.tabset}\n\n", num, KIND_LAB[[kind]]))
   for (l in names(tabs)) {
-    d <- tabs[[l]]
-    base <- d %>% filter(anchor == ".section") %>% select(feature, base = pct)
-    a <- d %>% filter(anchor != ".section") %>% inner_join(base, by = "feature") %>%
-      mutate(diff = pct - base, row = feat_label(anchor), grp = met_group(anchor))
-    col_ord <- base %>% arrange(desc(base)) %>% pull(feature)
+    isd <- identical(l, dl)
+    if (isd) {
+      A <- hs_split(tabs[[ra]]); B <- hs_split(tabs[[rb]])
+      a <- full_join(select(A$a, anchor, feature, dA = diff), select(B$a, anchor, feature, dB = diff),
+                     by = c("anchor", "feature")) %>% mutate(diff = dB - dA, pct = diff)
+      base <- full_join(rename(A$base, bA = base), rename(B$base, bB = base), by = "feature") %>%
+        transmute(feature, base = bB - bA)
+      col_ord <- A$base %>% arrange(desc(base)) %>% pull(feature)
+      fmt <- function(v) ifelse(is.finite(v), sprintf("%+.1f", v), "")
+    } else {
+      S <- hs_split(tabs[[l]]); a <- S$a; base <- S$base
+      col_ord <- base %>% arrange(desc(base)) %>% pull(feature)
+      fmt <- function(v) ifelse(v >= 10 | v == 0, sprintf("%.0f", v), sprintf("%.1f", v))
+    }
+    a <- mutate(a, row = feat_label(anchor), grp = met_group(anchor))
     rows <- bind_rows(a, base %>% mutate(row = "Whole section", grp = "Section", pct = base, diff = NA_real_))
     rows <- rows %>% mutate(row = factor(row, levels = rev(c("Whole section", ord_labels(unique(a$row))))),
                             grp = factor(grp, levels = c("Section", GROUP_LEVELS)),
-                            feature = factor(feature, levels = col_ord),
-                            lab = ifelse(pct >= 10 | pct == 0, sprintf("%.0f", pct), sprintf("%.1f", pct)))
+                            feature = factor(feature, levels = unique(c(col_ord, as.character(feature)))),
+                            lab = fmt(pct))
     lim <- lims_sym(a$diff)
     p <- ggplot(rows, aes(feature, row, fill = diff)) +
       geom_tile(colour = "white", linewidth = 0.5) +
       geom_text(aes(label = lab, fontface = ifelse(row == "Whole section", "bold", "plain")),
                 size = 2.3, colour = INK) +
-      fill_div(lim, "Difference\nfrom section\n(% points)", na.value = DIV_MID) +
+      fill_div(lim, if (isd) sprintf("Change,\n%s − %s\n(%% points)", TRT_COND, REF_COND) else "Difference\nfrom section\n(% points)",
+               na.value = DIV_MID) +
       scale_x_discrete(position = "top", labels = function(f) feat_disp(kind, f)) +
       theme_hm() + theme(axis.text.x.top = element_text(angle = 90, hjust = 0, vjust = 0.5)) +
       labs(title = paste(KIND_LAB[[kind]], "near each metabolite hotspot |", l),
-           subtitle = paste0("Numbers = ", KIND_UNIT[[kind]], ". Top row = whole section."))
+           subtitle = if (isd) sprintf("Change of (near hotspot − whole section), %s − %s, %% points. Top row = change of the whole section.",
+                                       TRT_COND, REF_COND) else
+             paste0("Numbers = ", KIND_UNIT[[kind]], ". Top row = whole section."))
     cat(sprintf("\n\n### %s\n\n", l)); print_grouped(facet_groups(p)); cat("\n\n")
   }
   invisible(TRUE)

@@ -74,3 +74,25 @@ Chosen from mock-ups drawn with real data.
   view. Ring widths are rounded to whole pixels, and the labels give the actual distances.
 - The cell-type lineage settings (`cell_levels.metadata`, `group_by`) are now read before the hotspot
   section, which also groups cell types by lineage.
+
+## Control vs treatment comparisons, condition values, labels (later on 30 Nov)
+
+- **Change tabs.** With two conditions, the heatmaps of the Spearman, Pearson and bivariate Moran
+  sections, the tile correlations (one per tile size) and the hotspot-neighbourhood overviews each
+  have a tab "Δ treatment − control". For hotspot neighbourhoods it is the change of (near hotspot −
+  whole section); its top row is the change of the whole section.
+- **Condition values = mean of sections.** A condition's correlation is the mean of each section's
+  own value, so each animal counts once. Pooling sections had mixed differences between animals into
+  the correlation, so a pooled value could be much stronger than any single section's. This applies to
+  the anatomical, Spearman, Pearson and tile correlations. At `stats.level: patient` a section has
+  too few units for its own correlation, so pooled units remain there.
+- **Across tile sizes.** With two conditions, the 16 pairs whose ρ differs most between the
+  conditions (at any size); with one condition, the 16 largest |ρ|. Pairs marked `show` in the study
+  workbook's `pairs` sheet are always added.
+- **By metabolite across tile sizes** (new): ρ against tile size per partner, thick line = condition
+  (mean of its sections), thin lines = single sections, as in the distance profiles of section 1.
+- **No highlight dots.** The change column of the control | change | treatment figures draws every
+  item the same way; the two largest changes are no longer red/blue.
+- **Labels.** Tile heatmaps with more than 26 columns no longer print values (they overlapped), and
+  keep room for the legend title. Narrow heatmaps wrap their title; long rotated names keep a bottom
+  margin; long pathway names shrink to fit their block; facet tick labels no longer touch.
