@@ -1,15 +1,18 @@
 # =============================================================================
-# corrMSI — EXPLORATORY example config
+# corrMSI — EXPLORATORY processing config
 # -----------------------------------------------------------------------------
-# Runs the full pipeline: ROI + cell mapping + halos + global Moran + local
+# Runs the full processing: ROI + cell mapping + halos + global Moran + local
 # Moran (LISA) + Spearman + Pearson + hotspot neighbourhood profiling.
 #
 # Use this template when starting a new study and you want the widest possible
-# output surface. Narrow it down for follow-up runs (see: example_focused_lisa.yaml).
+# output surface. Narrow it down for follow-up runs (see: processing_focused_lisa.yaml).
 #
 # Usage:
-#   python run_desi_from_config.py configs/example_exploratory.yaml
+#   corrmsi.bat processing <dataset>_processing.yaml
 # =============================================================================
+
+# Optional study workbook: its pairs sheet chooses which LISA maps are computed (map: yes/no).
+study_workbook: null    # e.g. "my_study.xlsx"
 
 io:
   zarr_path: "path/to/your/spatialdata.zarr"    # SpatialData object (DESI tables + shapes)
@@ -45,7 +48,8 @@ roi:
 # ---------- Cell-resolved mapping ----------
 cell:
   enabled: true
-  coordinate_system: "your_sample_name"   # target CS for sd.transform (usually the sample name)
+  coordinate_system: "your_sample_name"   # target CS for sd.transform (usually the sample name);
+                                          # "{sample}" = each section's own CS (zarr with several sections)
   mode: "spatialdata"                     # "spatialdata" (default) | "table" (legacy)
   crop_pixels_to_cell_extent: true        # tighten pixel table to cell bounding box
   shapes:
@@ -54,14 +58,14 @@ cell:
 
   radius_assignment:
     enabled: true
-    cell_radius_scalar: 3            # 1.0 = true cell boundary; >1 inflates for halo starting point
+    cell_radius_scalar: 3            # radius-rule pixel links only (pixel_to_cell_map; CELL__ when feature_assignment: radius)
     pixel_feature_mode: "onehot_any" # "onehot_any" | "counts"
     prefix: "CELL__"
     write_cell_meta_csv: true
     write_pixel_to_cell_map_csv: true
     halo:
       enabled: true
-      radius: 10                     # coordinate units — validated vs pixel spacing
+      radius: 2                      # DESI pixels beyond each cell's true boundary (1 inside the cell); same for every cell type
       decay: "gaussian"              # "linear" | "gaussian" | "binary"
       suffix: "_halo"
 

@@ -1,0 +1,174 @@
+# =============================================================================
+# corrMSI stats report (HTML) - template
+# -----------------------------------------------------------------------------
+#   corrmsi.bat stats_report this_file.yaml
+#
+# Relative paths are resolved from this file's folder. Only processing_config (or
+# out_dir) is required; everything else has a default.
+# =============================================================================
+
+title: "Study | dataset"
+
+# The processing YAML whose results this report shows. The results folder
+# (io.out_dir), ROI grouping, column prefixes/suffixes and hotspot quantile are
+# read from it. (pipeline_config, the older name, still works.)
+processing_config: "dataset_processing.yaml"
+# out_dir: "path/to/results"        # instead of processing_config
+
+# One workbook per study with the sheets samples, features, cells and pairs (see
+# corrmsi/study_workbook.py). It replaces design.sample_metadata, metabolites.metadata and
+# cell_levels.metadata; pairs marked show join lisa.include. Read by corrmsi.bat.
+study_workbook: null      # e.g. "my_study.xlsx"
+
+# true (default): p-values, significance stars and intervals are shown; false: descriptive only.
+p_values: true
+
+# Read LISA maps from this same masked run only. External folders are rejected.
+lisa_dirs: []
+
+output: "spatial_correlation_report.html"
+output_dir: null          # default <results folder>/report; keep reports apart from the CSVs
+
+# Which LISA maps the report embeds (each adds ~120 KB). Only the chosen files are read,
+# Generate selected maps in this run's local_bv folder.
+lisa:
+  top_n: 30               # per tab, ranked by the pass-1 bivariate Moran's I; null = all mapped pairs
+  rank: positive          # positive (co-located) | negative (avoiding) | absolute
+  pairs: null             # explicit list instead of top_n:
+  #   - ["PGE2 || PGD2", "ROI__vessel"]
+  include: null           # pairs always shown next to the top_n (the ratios: pairs are always added):
+  #   - ["12-HHTrE", "TXB2"]
+
+# Sample (section) -> condition. Omit for one section, or to show each section on its own.
+conditions: null
+#   Ctrl_section_1: Ctrl
+#   Treated_section_1: Treated
+# Condition colours: first condition blue, second red by default. Override per condition,
+# e.g. to keep a one-condition report in the colour its condition has in the other reports.
+condition_colours: null
+#   Treated: "#b8302f"
+
+roi:
+  columns: both          # both | binary | decay - which ROI columns every Met x ROI view shows
+  outside_label: "outside ROIs" # call it parenchyma only after independent validation
+  # exclude_regex: "_check"              # default: roi.roi_exclude_regex of the pipeline config
+  # group_regex: "(?i)^(Airway|Vessel)"   # default: roi.roi_group_regex of the pipeline config
+
+cell:
+  columns: both          # both | binary | halo
+
+metabolites:
+  metadata: null         # csv or xlsx, one row per feature; columns Feature (exact data name),
+                         # Display_name and any grouping columns (e.g. Group, Pathway, Class)
+  group_by: Group        # metadata column -> coloured blocks + ordering in every metabolite plot
+  group_order: []        # e.g. ["COX", "LOX", "CYP"]; unlisted groups follow alphabetically
+  within_group: alphabetical   # alphabetical | cluster
+  groups: null           # override {group: [features]}; default without metadata = acquisition
+  #   eicosanoids: ["PGE2 || PGD2", "TXB2"]
+  display_names: null    # {pipeline name: display name}
+  low_detection_fraction: 0.10   # metabolites with signal in fewer pixels than this (either condition) are greyed in 1.3
+
+anatomical_corr:
+  measures: [spearman, pearson, moran]   # section 5 - any of spearman | pearson | moran
+
+tissue:
+  mask: none               # masking must happen upstream using analysis.mask_path
+genes:
+  no_cells: na             # requires actual QC__n_cells; zero panel counts are not absence of cells
+
+stats:
+  level: patient           # descriptive units: one value per SECTION and compartment
+  outside_roi_block: auto  # for descriptive ROI-level summaries; outside tissue is not assumed parenchyma
+
+ratios:                    # metabolite pairs followed as log2 ratios (sections 3.2-3.4)
+  - ["12-HHTrE", "TXB2"]
+
+roc:
+  compartment: airway      # section 3.4: challenged vs control ROIs of this type
+
+cell_levels:               # "Metabolites by cell type" - only drawn when the run has cell data
+  metadata: null           # csv: Cell_type + a grouping column (cell types grouped in the plots)
+  group_by: Lineage
+  halo_px: 0               # 0 = the pixel the cell sits in; r = mean of the pixels within r
+  reference: compartment   # compartment | tissue - what each cell type is compared with
+  min_cells: 5             # cells a compartment of a section needs to serve as a reference
+  min_cells_type: 20       # cell types with fewer cells in a section are left out
+
+sections:                  # auto = shown when the data allow it; true / false force it
+  tissue_average: auto     # treated / control per patient - needs two conditions
+  roc: false               # apparent exploratory ROC, not held-out validation
+  anatomical_corr: auto    # control | change | treated per anatomical feature - needs two conditions
+  cell_levels: auto        # metabolites by cell type - needs cell data
+
+design:
+  type: unpaired          # paired requires explicit donor IDs across conditions
+  sample_metadata: null   # CSV: sample,bio_id,condition,sex; never use sex as the biological ID
+
+regions:
+  dilate_px: 1           # ROI grown by this many pixels vs outside annotated ROIs
+
+tiles:
+  size: 3                # "Correlations on tiles": k x k pixel tiles
+  min_cells: 3           # tiles with fewer cells get no cell-type share
+
+hotspot:
+  quantile: 0.90           # top 10% of a metabolite's pixels within each section...
+  min_width_um: null        # ...forming patches at least this wide in both directions (null = 2 pixels)
+  min_area_mm2: 0          # optional extra minimum patch area
+  roi_rings_um: [200, 500]  # section 1: zones around each ROI type for 'hotspots relative to anatomy'
+  radius: 1              # "nearby" = hotspot pixels + pixels within this many grid units
+
+pca:
+  max_pixels: 5000
+
+xy_scatter: false        # every metabolite against every other - slow and large
+
+# Spatial structure: full physical-distance profiles + direct treatment differences.
+# donor = biological replicate (mouse or human); roi = each annotated polygon;
+# pixel = local spatial-order contributions, not a global I for each pixel.
+# inference: biological (default) | selected_units (assumes independent, exploratory) | none.
+# Annulus uses successive distance bands; cumulative uses all neighbours up to a radius.
+# pixel_size_by_sample: {section_1: 33, section_2: 40} overrides pixel_size_um.
+# Native pitch falls back ONLY to the declared pipeline physical_pixel_size_um.
+# Different native supports block tests unless harmonized with common_grid_um >= all pitches.
+# common_grid_um uses area-weighted square footprints; no upsampling. ROI membership
+# requires >50% of a coarse pixel's tissue area; mixed boundaries stay unassigned.
+# Verification flags are factual QC records: set true only after actual mask/scale checks.
+# detection_thresholds: {feature: calibrated threshold}; null => detected extent unavailable.
+# patch_thresholds: {feature: absolute threshold}; null => strict within-map quantile mask.
+# pixel display/export limits affect dots/CSV only; all pixels enter calculations and tests.
+# output_dir: null => <report output_dir>/spatial_structure/<settings+input hash>.
+spatial_structure:
+  enabled: true
+  distance_mode: annulus
+  breaks_um:
+  - 0
+  - 150
+  - 300
+  - 600
+  - 1200
+  primary_upper_um: 300
+  pixel_size_um: null
+  pixel_size_by_sample: null
+  coordinate_step: 1       # native raw x/y increment per pixel; preserves masked-out rows
+  common_grid_um: null
+  min_tissue_fraction: 0.5
+  physical_scale_verified: false
+  input_mask_verified: false
+  replicate_level: donor
+  inference: biological
+  adjust_sex: true
+  detection_thresholds: null
+  patch_thresholds: null
+  patch_quantile: 0.9
+  patch_connectivity: 8
+  min_patch_area_um2: 0
+  min_pixels: 20
+  pixel_display_max: 1500
+  pixel_export_max: 5000
+  plot_features: null
+  map_features: null
+  map_max_samples: 6
+  output_dir: null
+
+# Set sections.spatial_structure_only: true for a focused report ending after this chapter.

@@ -7,6 +7,8 @@ import hashlib
 import pickle
 import logging
 import shapely
+from publication_utils import (permutation_count, stable_seed, numpy_random_seed,
+                               local_p_values, cell_join_keys)
 from collections import defaultdict
 from typing import Dict, List, Optional, Sequence, Tuple, Any
 
@@ -24,6 +26,7 @@ except Exception:
 
 from spatialdata import SpatialData
 import time
+import warnings
 import spatialdata as sd
 
 try:
@@ -95,12 +98,19 @@ def choose_sample_from_shape_name(shape_name: str, cs_names: Sequence[str]) -> O
 # ----------------------------
 
 def _geom_to_polygon(geom):
-    # Match notebook behavior: if MultiPolygon, take largest piece; then buffer(0) to fix validity
-    if isinstance(geom, MultiPolygon) or getattr(geom, "geom_type", None) == "MultiPolygon":
-        geom = max(list(geom.geoms), key=lambda g: g.area)
-    if not hasattr(geom, "exterior"):
-        raise ValueError(f"Geometry type '{getattr(geom, 'geom_type', type(geom))}' has no exterior.")
-    return Polygon(geom.exterior.coords).buffer(0)
+    """Repair polygonal ROIs while preserving holes and disconnected components.
+
+    This intentionally corrects the older notebook's exterior-only behaviour.
+    Non-polygonal repair remnants are rejected rather than silently annotated.
+    """
+    if geom is None or geom.is_empty:
+        raise ValueError("ROI geometry is empty")
+    if geom.geom_type not in {"Polygon", "MultiPolygon"}:
+        raise ValueError(f"Expected polygonal ROI, got {geom.geom_type}")
+    fixed = geom if geom.is_valid else shapely.make_valid(geom)
+    if fixed.geom_type not in {"Polygon", "MultiPolygon"} or fixed.is_empty:
+        raise ValueError("ROI repair produced non-polygonal remnants; review the annotation")
+    return fixed
 
 
 def annotate_pixels_with_roi_strtree(
@@ -112,6 +122,7 @@ def annotate_pixels_with_roi_strtree(
     chunk_size: int = 200_000,  # kept for API compatibility, not used
     desi_table_name: str = "DESI_NORM_obs",
     roi_subset: Optional[Sequence[str]] = None,
+    roi_exclude_regex: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     ROI annotation using sd.polygon_query (coordinate-system aware).
@@ -127,10 +138,21 @@ def annotate_pixels_with_roi_strtree(
     desi_table_name  : name of the DESI table in sdata (needed for polygon_query lookup)
     roi_subset       : if provided, only annotate pixels within these named ROIs
                        (e.g. ["Cortex", "Hippocampus"]). Useful to speed up test runs.
+    roi_exclude_regex: ROI labels matching this regex (case-insensitive) are ignored -
+                       their pixels stay unannotated, as if the polygon were not drawn.
     """
     roi_subset_set = set(roi_subset) if roi_subset else None
     out_parts = []
     samples = sorted(pixels["sample"].unique().tolist())
+
+    # Query only the DESI table and the grids it annotates. polygon_query on the
+    # full object also crops every image in the coordinate system, which is what
+    # made this step slow (~48 s vs ~2 s per ROI with a large DAPI image).
+    _attrs = {}
+    if desi_table_name in sdata.tables:
+        _attrs = sdata.tables[desi_table_name].uns.get("spatialdata_attrs", {}) or {}
+    _regions = _attrs.get("region", [])
+    _regions = [_regions] if isinstance(_regions, str) else list(_regions or [])
     n_samples = len(samples)
 
     for si, sample in enumerate(samples, start=1):
@@ -157,24 +179,44 @@ def annotate_pixels_with_roi_strtree(
         else:
             print(f"[roi] ({si}/{n_samples}) sample={sample} pixels={len(g):,} rois={n_rois} method=polygon_query")
 
+        sdata_q = sdata
+        _grids = [r for r in _regions if r in sdata.shapes and str(r).startswith(sample)]
+        if _grids:
+            try:
+                with warnings.catch_warnings():
+                    # the table still lists the other samples' grids as regions
+                    warnings.filterwarnings("ignore", message=".*is not present in the SpatialData object.*")
+                    sdata_q = sdata.subset(_grids + [desi_table_name], filter_tables=True)
+            except Exception as e:
+                print(f"[roi]   subset failed ({e}); querying the full object")
+
         # Build a map: plain obs_name (str) -> composite pixel_id index used in g
         # g.index = "sample__obsname", g["obs_name"] = plain obsname
         obs_to_pixel_id = pd.Series(g.index, index=g["obs_name"].astype(str)).to_dict()
 
         assigned = 0
+        n_excluded = 0
         for i in range(n_rois):
             roi_label = str(roi_gdf[roi_label_col].iloc[i])
 
             # Skip if a subset is requested and this ROI is not in it
             if roi_subset_set and roi_label not in roi_subset_set:
                 continue
+            if roi_exclude_regex and re.search(roi_exclude_regex, roi_label, flags=re.IGNORECASE):
+                n_excluded += 1
+                continue
             geom = roi_gdf.geometry.iloc[i]
             roi_poly = _geom_to_polygon(geom)
 
             try:
-                crop = sd.polygon_query(sdata, roi_poly, target_coordinate_system=sample)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message=".*is not present in the SpatialData object.*")
+                    crop = sd.polygon_query(sdata_q, roi_poly, target_coordinate_system=sample)
             except Exception as e:
-                print(f"[roi]   skipping roi='{roi_label}': polygon_query error: {e}")
+                if "at least one element" in str(e):
+                    print(f"[roi]   roi='{roi_label}': no DESI pixels inside this polygon - skipped")
+                else:
+                    print(f"[roi]   skipping roi='{roi_label}': polygon_query error: {e}")
                 continue
 
             if desi_table_name not in crop.tables:
@@ -196,7 +238,8 @@ def annotate_pixels_with_roi_strtree(
         g[output_col] = g[output_col].astype("category")
         dt = time.time() - t0
         frac = g[output_col].notna().mean() * 100.0
-        print(f"[roi]   done sample={sample} assigned={assigned:,}/{len(g):,} ({frac:.1f}%) time={dt:.1f}s")
+        excl = f" ignored={n_excluded} ROI(s) matching {roi_exclude_regex!r}" if n_excluded else ""
+        print(f"[roi]   done sample={sample} assigned={assigned:,}/{len(g):,} ({frac:.1f}%) time={dt:.1f}s{excl}")
 
         out_parts.append(g)
 
@@ -466,19 +509,22 @@ def add_cell_halo_columns(
     cell_x_col: str = "cell_x",
     cell_y_col: str = "cell_y",
     cell_type_col: str = "cell_type",
-    effective_radius_col: str = "effective_radius",
+    radius_col: str = "cell_radius",
+    pixel_xy: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """Add continuous distance-decay halo columns for each CELL__* binary column.
 
     For each cell-type binary column (0/1), creates ``<col><suffix>`` where:
 
-    * Pixels **inside** a cell of that type → 1.0
-    * Pixels **outside but within halo_radius of any cell edge** → decayed value in (0, 1)
-    * Pixels **beyond halo_radius from every cell edge** → 0.0
+    * Pixels whose centre lies **inside** a cell of that type → 1.0
+    * Pixels **outside but within halo_radius of any cell boundary** → decayed value in (0, 1)
+    * Pixels **beyond halo_radius from every cell boundary** → 0.0
 
-    Distance is measured from the nearest cell's **edge** (centroid distance minus
-    that cell's effective_radius), not from the centroid itself.  This means the
-    halo starts at the cell boundary and extends outward by halo_radius units.
+    The cell body is each cell's true radius (``radius_col``, from its area), so it
+    mimics the cell boundary. Distance is measured from the nearest cell's boundary
+    (centroid distance minus that radius), and the halo extends halo_radius beyond
+    it - the same width for every cell type. ``cell_radius_scalar`` does not apply
+    here; it only sets the radius-rule pixel links.
 
     Decay modes — same as add_roi_distance_columns:
     ``"linear"``, ``"gaussian"`` (sigma = halo_radius / 3), ``"binary"``.
@@ -486,14 +532,40 @@ def add_cell_halo_columns(
     Parameters
     ----------
     halo_radius
-        In the same units as x/y (raw grid pixel units for DESI).
+        In DESI pixels. Without ``pixel_xy`` the pixels' own x/y are used, so this is
+        raw grid units. With ``pixel_xy`` it is converted per sample with that sample's
+        pixel spacing in the ``pixel_xy`` units.
+    pixel_xy
+        Optional DataFrame (index = pixel ids, columns x, y) giving each pixel's
+        position in the coordinate system of ``cell_meta`` - the coordinates the
+        cells were matched in. Needed whenever cells are not in raw grid units;
+        otherwise halo distances compare two different coordinate systems.
     cell_feature_cols
         The CELL__* binary column names already present in pixels (from
         pixel_celltype_features).  A halo column is added for each.
     """
     from sklearn.neighbors import KDTree
 
+    if not np.isfinite(halo_radius) or halo_radius <= 0:
+        raise ValueError("halo_radius must be positive and finite")
     pixels = pixels.copy()
+
+    # pixel coordinates (and halo radius in those units) per sample
+    sample_xy: Dict[str, Tuple[np.ndarray, pd.Index, float]] = {}
+    for sample in pixels[sample_col].unique():
+        g = pixels.loc[pixels[sample_col] == sample]
+        if pixel_xy is not None:
+            xy = pixel_xy.reindex(g.index)[["x", "y"]].to_numpy(float)
+            ok = np.isfinite(xy).all(axis=1)
+            idx, xy = g.index[ok], xy[ok]
+            if len(xy) > 1:
+                d = KDTree(xy).query(xy, k=2)[0][:, 1]
+                spacing = float(np.median(d))
+            else:
+                spacing = 1.0
+        else:
+            idx, xy, spacing = g.index, g[[x_col, y_col]].to_numpy(float), 1.0
+        sample_xy[sample] = (xy, idx, halo_radius * spacing)
 
     for col in cell_feature_cols:
         # Recover cell type name by stripping the prefix
@@ -503,8 +575,10 @@ def add_cell_halo_columns(
         pixels[new_col] = 0.0
 
         for sample in pixels[sample_col].unique():
-            mask_sample = pixels[sample_col] == sample
-            g = pixels.loc[mask_sample]
+            all_xy, all_idx, r_units = sample_xy[sample]
+            if not len(all_idx):
+                continue
+            g = pixels.loc[all_idx]
 
             # Cells of this type in this sample
             if "sample" in cell_meta.columns:
@@ -517,36 +591,35 @@ def add_cell_halo_columns(
                 continue
 
             cell_xy = cm_type[[cell_x_col, cell_y_col]].to_numpy(float)
-            cell_radii = cm_type[effective_radius_col].to_numpy(float)
+            cell_radii = cm_type[radius_col].to_numpy(float)
 
-            # Pixels already inside → 1.0
-            inside_mask = g[col].astype(bool)
-            pixels.loc[g.index[inside_mask], new_col] = 1.0
+            # Evaluate actual circular edge distances for every pixel centre.
+            # A CELL presence/count feature can instead represent a cell centroid
+            # assigned anywhere inside the pixel and is not a geometric inside flag.
+            outside_mask = pd.Series(True, index=g.index)
 
-            # Pixels outside → measure distance to nearest cell edge
-            outside_mask = ~inside_mask
-            if not outside_mask.any():
-                continue
-
-            pix_xy = g.loc[outside_mask, [x_col, y_col]].to_numpy(float)
+            pix_xy = all_xy[outside_mask.to_numpy()]
             tree = KDTree(cell_xy)
 
-            # Distance to nearest centroid + index of that centroid
-            dists_centroid, idx_nearest = tree.query(pix_xy, k=1)
-            dists_centroid = dists_centroid.ravel()
-            idx_nearest = idx_nearest.ravel()
-
-            # Distance beyond the cell edge  (can be negative if inside — clamp to 0)
-            edge_dist = np.maximum(0.0, dists_centroid - cell_radii[idx_nearest])
+            # A farther centroid can have the closest edge when radii differ.
+            # Every cell that can affect the halo lies within max(radius)+halo.
+            if not np.isfinite(cell_radii).all() or (cell_radii < 0).any():
+                raise ValueError("Cell radii must be finite and non-negative")
+            candidates = tree.query_radius(pix_xy, r=float(cell_radii.max()) + r_units)
+            edge_dist = np.full(len(pix_xy), np.inf)
+            for pi, cand in enumerate(candidates):
+                if len(cand):
+                    d = np.linalg.norm(cell_xy[cand] - pix_xy[pi], axis=1) - cell_radii[cand]
+                    edge_dist[pi] = max(0., float(d.min()))
 
             if decay == "binary":
-                vals = (edge_dist <= halo_radius).astype(float)
+                vals = (edge_dist <= r_units).astype(float)
             elif decay == "linear":
-                vals = np.clip(1.0 - edge_dist / halo_radius, 0.0, 1.0)
+                vals = np.clip(1.0 - edge_dist / r_units, 0.0, 1.0)
             elif decay == "gaussian":
-                sigma = halo_radius / 3.0
+                sigma = r_units / 3.0
                 vals = np.exp(-0.5 * (edge_dist / sigma) ** 2)
-                vals[edge_dist > halo_radius] = 0.0
+                vals[edge_dist > r_units] = 0.0
             else:
                 raise ValueError(
                     f"Unknown decay mode: {decay!r}. Choose 'binary', 'linear', or 'gaussian'."
@@ -752,26 +825,53 @@ def align_series_to_shapes(
     cell_gdf_t: "gpd.GeoDataFrame",
     adata,
     value_col: str,
+    region: Optional[str] = None,
 ) -> pd.Series:
     """Align a table obs column to a transformed cell shapes GeoDataFrame.
 
     Tries:
-      1) direct match: shapes index ~ obs_names
-      2) ID column match (cell_id/Object_ID/etc.)
+      0) region match: when the table annotates shape elements (spatialdata
+         region_key + instance_key) and ``region`` names the shapes element,
+         only that region's rows are used, matched by instance_key. A table
+         that covers several sections usually restarts its row names at 0 in
+         each, so names alone would mix sections.
+      1) direct match: shapes index ~ obs_names (unique names only)
+      2) ID column match (cell_id/Object_ID/etc., unique IDs only)
       3) NN fallback on x/y columns in table
     """
     shape_idx = pd.Index(cell_gdf_t.index.astype(str))
     obs_names = pd.Index(adata.obs_names.astype(str))
 
+    # Case 0: the rows of this shapes element, by instance key
+    attrs = adata.uns.get("spatialdata_attrs", {}) or {}
+    rk, ik = attrs.get("region_key"), attrs.get("instance_key")
+    if region is not None and rk in adata.obs.columns and ik in adata.obs.columns:
+        sub = adata.obs.loc[adata.obs[rk].astype(str).to_numpy() == str(region)]
+        if len(sub):
+            keys = pd.Index(sub[ik].astype(str))
+            if not keys.is_unique:
+                raise ValueError(f"'{ik}' repeats within region '{region}': cannot match table rows to cells")
+            share = shape_idx.isin(keys).mean()
+            if share < 0.98:
+                raise ValueError(f"only {share:.1%} of the '{region}' shapes have a row in the table "
+                                 f"(matched by '{ik}')")
+            out = pd.Series(sub[value_col].to_numpy(), index=keys, name=value_col).reindex(shape_idx)
+            out.index = shape_idx
+            return out
+
     # Case 1: direct match
-    if shape_idx.isin(obs_names).mean() > 0.98:
+    if obs_names.is_unique and shape_idx.isin(obs_names).mean() > 0.98:
         out = adata.obs.loc[shape_idx, value_col]
         out.index = shape_idx
         return out
+    if not obs_names.is_unique and shape_idx.isin(obs_names).mean() > 0.98:
+        raise ValueError(f"Row names repeat in the table holding '{value_col}' (e.g. 0..n in every section) "
+                         "and it has no region annotation for these shapes: cannot match rows to cells")
 
     # Case 2: id columns
     candidate_id_cols = ["cell_id", "Cell_ID", "object_id", "Object_ID", "roi", "ROI", "Number", "id"]
-    id_col = next((c for c in candidate_id_cols if c in adata.obs.columns), None)
+    id_col = next((c for c in candidate_id_cols
+                   if c in adata.obs.columns and adata.obs[c].astype(str).is_unique), None)
     if id_col is not None:
         map_df = (
             pd.DataFrame({
@@ -825,7 +925,7 @@ def build_pixel_to_cell_radius_map_spatialdata(
 
     Returns:
       pixel_cell: columns [pixel_id, cell_idx, sample]
-      cell_meta:  columns [cell_idx, cell_type, cell_area, cell_radius, effective_radius, cell_x, cell_y, sample]
+      cell_meta:  columns [cell_idx, cell_id, cell_type, cell_area, cell_radius, effective_radius, cell_x, cell_y, sample, pixel_id]
     """
     # transform cell shapes into the CS used by pixels for this sample
     if gpd is None:
@@ -846,10 +946,17 @@ def build_pixel_to_cell_radius_map_spatialdata(
     ad_ct = sdata.tables[cell_type_table_name]
     ad_ar = sdata.tables[cell_area_table_name]
 
-    cell_types_all = align_series_to_shapes(cell_gdf_t, ad_ct, cell_type_col).astype(str).fillna("NA")
-    cell_area_all = pd.to_numeric(align_series_to_shapes(cell_gdf_t, ad_ar, cell_area_col), errors="coerce").to_numpy(float)
+    cell_types_raw = align_series_to_shapes(cell_gdf_t, ad_ct, cell_type_col, region=cell_shapes_name)
+    cell_area_all = pd.to_numeric(align_series_to_shapes(cell_gdf_t, ad_ar, cell_area_col,
+                                                         region=cell_shapes_name), errors="coerce").to_numpy(float)
+    # shapes without a table row have no type: leave them out rather than inventing a "nan" type
+    no_type = cell_types_raw.isna().to_numpy()
+    if no_type.any():
+        print(f"[cell] {cell_shapes_name}: {int(no_type.sum()):,} shapes have no row in "
+              f"'{cell_type_table_name}' and are left out")
+    cell_types_all = cell_types_raw.astype(str)
 
-    keep_mask = np.ones(len(cell_gdf_t), dtype=bool)
+    keep_mask = ~no_type
     if rm_cell_types:
         rm_set = set(map(str, rm_cell_types))
         keep_mask &= ~cell_types_all.astype(str).isin(rm_set).to_numpy()
@@ -857,12 +964,14 @@ def build_pixel_to_cell_radius_map_spatialdata(
     cell_xy = cell_xy_all[keep_mask]
     cell_types = cell_types_all.to_numpy()[keep_mask].astype(str)
     cell_area = cell_area_all[keep_mask].astype(float)
+    cell_ids = cell_gdf_t.index.astype(str).to_numpy()[keep_mask]
 
     cell_radius = np.sqrt(cell_area / np.pi)
     effective_radius = float(cell_radius_scalar) * cell_radius
 
     cell_meta = pd.DataFrame({
         "cell_idx": np.arange(cell_xy.shape[0], dtype=int),
+        "cell_id": cell_ids,
         "cell_type": cell_types,
         "cell_area": cell_area,
         "cell_radius": cell_radius,
@@ -871,6 +980,18 @@ def build_pixel_to_cell_radius_map_spatialdata(
         "cell_y": cell_xy[:, 1],
         "sample": sample,
     })
+
+    # The pixel each cell sits in (nearest pixel centre, within ~half a pixel).
+    # The radius mapping below only links cells whose radius reaches a pixel
+    # centre; this column places every cell, so cell counts per area use them all.
+    cell_meta["pixel_id"] = None
+    if desi_xy.shape[0] > 1 and cell_xy.shape[0]:
+        ptree = KDTree(desi_xy)
+        spacing = float(np.median(ptree.query(desi_xy, k=2)[0][:, 1]))
+        d_c, i_c = ptree.query(cell_xy, k=1)
+        pid = np.asarray(g.index, dtype=object)[i_c.ravel()]
+        pid[d_c.ravel() > 0.75 * spacing] = None
+        cell_meta["pixel_id"] = pid
 
     # Build containment mapping
     tree = KDTree(cell_xy)
@@ -967,7 +1088,10 @@ def pixel_celltype_features(
     if pixel_cell.empty:
         return pixels_df, []
 
-    merged = pixel_cell.merge(cell_meta[["cell_idx", "cell_type"]], on="cell_idx", how="left")
+    keys = cell_join_keys(pixel_cell, cell_meta)
+    merged = pixel_cell.merge(cell_meta[keys + ["cell_type"]], on=keys, how="left", validate="many_to_one")
+    if merged["cell_type"].isna().any():
+        raise ValueError("Pixel-cell links contain unknown cells")
     ct = merged.groupby(["pixel_id", "cell_type"]).size().unstack(fill_value=0)
 
     if mode == "onehot_any":
@@ -988,6 +1112,7 @@ def spearman_pairs(
     pairs: Sequence[Tuple[str, str]],
     sample_sets: Sequence[Sequence[str]],
     sample_col: str = "sample",
+    iid_pvalues: bool = False,
 ) -> pd.DataFrame:
     rows = []
     for ss in sample_sets:
@@ -1001,7 +1126,7 @@ def spearman_pairs(
                 continue
             rho, p = spearmanr(x, y, nan_policy="omit")
             rows.append(dict(method="spearman", sample_set=label, x_var=a, y_var=b,
-                             n=int(np.sum(~np.isnan(x) & ~np.isnan(y))), stat=float(rho), p=float(p)))
+                             n=int(np.sum(~np.isnan(x) & ~np.isnan(y))), stat=float(rho), p=float(p) if iid_pvalues else np.nan, inference="iid_pixels_exploratory" if iid_pvalues else "descriptive"))
     return pd.DataFrame(rows)
 
 
@@ -1010,6 +1135,7 @@ def pearson_pairs(
     pairs: Sequence[Tuple[str, str]],
     sample_sets: Sequence[Sequence[str]],
     sample_col: str = "sample",
+    iid_pvalues: bool = False,
 ) -> pd.DataFrame:
     """Compute Pearson r for each pair across each sample set."""
     rows = []
@@ -1027,7 +1153,7 @@ def pearson_pairs(
                 continue
             r, p = pearsonr(x, y)
             rows.append(dict(method="pearson", sample_set=label, x_var=a, y_var=b,
-                             n=int(len(x)), stat=float(r), p=float(p)))
+                             n=int(len(x)), stat=float(r), p=float(p) if iid_pvalues else np.nan, inference="iid_pixels_exploratory" if iid_pvalues else "descriptive"))
     return pd.DataFrame(rows)
 
 
@@ -1048,25 +1174,25 @@ def _weights_cache_key(xy: np.ndarray, wtype: str, threshold: Optional[float],
                         threshold_multiplier: float, knn_k: int, binary: bool) -> str:
     """Stable hash key for a weights configuration."""
     h = hashlib.md5()
+    h.update(b"corrMSI-weights-v2-full-grid-spacing")
     h.update(xy.tobytes())
     h.update(f"{wtype}|{threshold}|{threshold_multiplier}|{knn_k}|{binary}".encode())
     return h.hexdigest()
 
 
 def _estimate_distance_threshold(xy: np.ndarray, sample_size: int = 5000) -> float:
-    """Estimate a suitable distance threshold as median nearest-neighbour distance.
-
-    For large arrays a random subsample of `sample_size` points is used to
-    keep runtime manageable.
-    """
+    """Query a deterministic subset against the full lattice, without thinning it."""
     from sklearn.neighbors import NearestNeighbors
-    n = xy.shape[0]
-    if n > sample_size:
-        idx = np.random.default_rng(0).choice(n, size=sample_size, replace=False)
-        xy = xy[idx]
-    nn = NearestNeighbors(n_neighbors=2).fit(xy)
-    dists, _ = nn.kneighbors(xy)
-    return float(np.median(dists[:, 1]) * 1.01)
+    xy = np.asarray(xy, dtype=float)
+    if len(xy) < 2 or not np.isfinite(xy).all() or sample_size < 1:
+        raise ValueError("Need >=2 finite coordinates and a positive query sample size")
+    query = xy
+    if len(xy) > sample_size:
+        query = xy[np.random.default_rng(0).choice(len(xy), size=sample_size, replace=False)]
+    d = NearestNeighbors(n_neighbors=2).fit(xy).kneighbors(query)[0][:, 1]
+    if np.median(d) <= 0:
+        raise ValueError("Duplicate pixel coordinates prevent estimation of lattice spacing")
+    return float(np.median(d) * 1.01)
 
 
 def build_weights(
@@ -1154,7 +1280,7 @@ def _moran_extract(mi_obj) -> Dict[str, float]:
     I = float(getattr(mi_obj, "I"))
     p_norm = float(getattr(mi_obj, "p_norm", np.nan))
     z_norm = getattr(mi_obj, "z_norm", None)
-    z_norm = float(z_norm) if z_norm is not None else (float(norm.isf(p_norm)) * np.sign(I) if np.isfinite(p_norm) else np.nan)
+    z_norm = float(z_norm) if z_norm is not None else (float(norm.isf(p_norm / 2.)) * np.sign(I) if np.isfinite(p_norm) else np.nan)
 
     # permutation stats if present
     p_sim = getattr(mi_obj, "p_sim", None)
@@ -1191,6 +1317,8 @@ def moran_univariate_per_sample(
     knn_k: int = 8,
     binary: bool = True,
     permutations: Optional[int] = None,
+    seed: int = 0,
+    two_tailed: bool = True,
     cache_dir: Optional[str] = None,
 ) -> pd.DataFrame:
     if Moran is None:
@@ -1205,12 +1333,23 @@ def moran_univariate_per_sample(
             binary=binary, cache_dir=cache_dir)
         for i, c in enumerate(value_cols, 1):
             print(f"  [univariate moran] {sample}  {i}/{n_cols}: {c}", flush=True)
-            v = g[c].to_numpy(float)
-            if np.all(np.isnan(v)) or np.nanstd(v) == 0:
+            valid = np.isfinite(g[c].to_numpy(float))
+            gv = g.loc[valid]
+            v = gv[c].to_numpy(float)
+            if len(gv) < 4 or np.std(v) == 0:
                 continue
-            v = np.nan_to_num(v, nan=np.nanmean(v))
-            mi = Moran(v, w, two_tailed=False, permutations=permutations) if permutations else Moran(v, w, two_tailed=False)
+            wp, wmeta = build_weights(gv[[x_col, y_col]].to_numpy(float), wtype=wtype,
+                threshold=threshold, threshold_multiplier=threshold_multiplier,
+                knn_k=min(knn_k, len(gv)-1), binary=binary, cache_dir=cache_dir)
+            nperm = permutation_count(permutations)
+            with numpy_random_seed(stable_seed(seed, sample, c, "global_uni")):
+                mi = Moran(v, wp, two_tailed=two_tailed, permutations=nperm)
             ext = _moran_extract(mi)
+            ext["p_sim_raw"] = ext.get("p_sim", np.nan)
+            if two_tailed:
+                ext["p_sim"] = min(1., 2. * ext["p_sim"]) if np.isfinite(ext["p_sim"]) else np.nan
+            ext.update(permutations=nperm, seed=seed, two_tailed=two_tailed,
+                       permutation_tail_rule="doubled_min_tail" if two_tailed else "esda_min_tail")
             rows.append(dict(method="moran_univariate", sample=sample, x_var=c, y_var=None, n=len(v), **ext))
     return pd.DataFrame(rows)
 
@@ -1226,6 +1365,8 @@ def moran_bivariate_per_sample(
     knn_k: int = 8,
     binary: bool = True,
     permutations: Optional[int] = None,
+    seed: int = 0,
+    two_tailed: bool = True,
     cache_dir: Optional[str] = None,
 ) -> pd.DataFrame:
     if Moran_BV is None:
@@ -1240,14 +1381,23 @@ def moran_bivariate_per_sample(
             binary=binary, cache_dir=cache_dir)
         for i, (a, b) in enumerate(pairs, 1):
             print(f"  [bivariate moran] {sample}  {i}/{n_pairs}: {a} ~ {b}", flush=True)
-            x = g[a].to_numpy(float)
-            y = g[b].to_numpy(float)
-            if np.nanstd(x) == 0 or np.nanstd(y) == 0:
+            valid = np.isfinite(g[[a, b]].to_numpy(float)).all(axis=1)
+            gv = g.loc[valid]
+            x, y = gv[a].to_numpy(float), gv[b].to_numpy(float)
+            if len(gv) < 4 or np.std(x) == 0 or np.std(y) == 0:
                 continue
-            x = np.nan_to_num(x, nan=np.nanmean(x))
-            y = np.nan_to_num(y, nan=np.nanmean(y))
-            mbv = Moran_BV(x, y, w, permutations=permutations) if permutations else Moran_BV(x, y, w)
+            wp, wmeta = build_weights(gv[[x_col, y_col]].to_numpy(float), wtype=wtype,
+                threshold=threshold, threshold_multiplier=threshold_multiplier,
+                knn_k=min(knn_k, len(gv)-1), binary=binary, cache_dir=cache_dir)
+            nperm = permutation_count(permutations)
+            with numpy_random_seed(stable_seed(seed, sample, a, b, "global_bv")):
+                mbv = Moran_BV(x, y, wp, permutations=nperm)
             ext = _moran_extract(mbv)
+            ext["p_sim_raw"] = ext.get("p_sim", np.nan)
+            if two_tailed:
+                ext["p_sim"] = min(1., 2. * ext["p_sim"]) if np.isfinite(ext["p_sim"]) else np.nan
+            ext.update(permutations=nperm, seed=seed, two_tailed=two_tailed,
+                       permutation_tail_rule="doubled_min_tail" if two_tailed else "esda_min_tail")
             rows.append(dict(method="moran_bivariate", sample=sample, x_var=a, y_var=b, n=len(x), **ext))
     return pd.DataFrame(rows)
 
@@ -1291,7 +1441,7 @@ def combine_moran_effects(
         p = np.clip(g[p_source].to_numpy(float), 1e-300, 1.0)
         chi_stat = float(-2.0 * np.sum(np.log(p)))
         df_chi = 2 * len(p)
-        p_fisher = float(1.0 - chi2.cdf(chi_stat, df=df_chi))
+        p_fisher = float(chi2.sf(chi_stat, df=df_chi))
 
         # Stouffer
         z = g[z_source].to_numpy(float)
@@ -1308,7 +1458,7 @@ def combine_moran_effects(
             w = np.ones_like(z)
 
         z_st = float(np.sum(w * z) / np.sqrt(np.sum(w * w))) if np.sum(w * w) > 0 else float(np.mean(z))
-        p_stouffer = float(2.0 * (1.0 - norm.cdf(abs(z_st))))
+        p_stouffer = float(2.0 * norm.sf(abs(z_st)))
 
         # Random-effects (DerSimonian–Laird) on I using se if available
         I_re = se_re = z_re = p_re = tau2 = np.nan
@@ -1329,7 +1479,7 @@ def combine_moran_effects(
                 I_re = float(np.sum(w_re * I_m) / np.sum(w_re))
                 se_re = float(np.sqrt(1.0 / np.sum(w_re)))
                 z_re = float(I_re / se_re) if se_re > 0 else np.nan
-                p_re = float(2.0 * (1.0 - norm.cdf(abs(z_re)))) if np.isfinite(z_re) else np.nan
+                p_re = float(2.0 * norm.sf(abs(z_re))) if np.isfinite(z_re) else np.nan
 
         out = dict(
             k_samples=int(g.shape[0]),
@@ -1371,6 +1521,8 @@ def local_moran_univariate_summary_per_sample(
     knn_k: int = 8,
     binary: bool = True,
     permutations: Optional[int] = None,
+    seed: int = 0,
+    two_tailed: bool = True,
     alpha: float = 0.05,
     fdr_on_local_p: bool = True,
     p_source: str = "auto",  # auto|p_sim|p_z_sim|p_norm
@@ -1390,36 +1542,21 @@ def local_moran_univariate_summary_per_sample(
 
         for i, c in enumerate(value_cols, 1):
             print(f"  [local moran uni] {sample}  {i}/{n_cols}: {c}", flush=True)
-            x = g[c].to_numpy(float)
-            if np.all(np.isnan(x)) or np.nanstd(x) == 0:
+            valid = np.isfinite(g[c].to_numpy(float))
+            gv = g.loc[valid]
+            x = gv[c].to_numpy(float)
+            if len(gv) < 4 or np.std(x) == 0:
                 continue
-            x = np.nan_to_num(x, nan=np.nanmean(x))
+            wp, wmeta = build_weights(gv[[x_col, y_col]].to_numpy(float), wtype=wtype,
+                threshold=threshold, threshold_multiplier=threshold_multiplier,
+                knn_k=min(knn_k, len(gv)-1), binary=binary, cache_dir=cache_dir)
+            nperm = permutation_count(permutations)
+            ml = Moran_Local(x, wp, permutations=nperm,
+                             seed=stable_seed(seed, sample, c, "local_uni"),
+                             keep_simulations=(p_source == "p_z_sim"), n_jobs=1)
 
-            ml = Moran_Local(x, w, permutations=permutations) if permutations else Moran_Local(x, w)
-
-            # choose p-values
-            if p_source == "auto":
-                pvals = getattr(ml, "p_sim", None)
-                if pvals is None or (not permutations):
-                    pvals = getattr(ml, "p_z_sim", None)
-                if pvals is None:
-                    pvals = getattr(ml, "p_norm", None)
-            elif p_source == "p_sim":
-                pvals = getattr(ml, "p_sim", None)
-            elif p_source == "p_z_sim":
-                pvals = getattr(ml, "p_z_sim", None)
-            else:
-                pvals = getattr(ml, "p_norm", None)
-
-            if pvals is None:
-                # last resort: use normal approx from z
-                z = getattr(ml, "z_norm", None)
-                if z is None:
-                    pvals = np.full_like(ml.Is, np.nan, dtype=float)
-                else:
-                    pvals = 2.0 * (1.0 - norm.cdf(np.abs(z)))
-
-            pvals = np.asarray(pvals, dtype=float)
+            pvals, actual_p_source = local_p_values(ml, nperm, p_source, two_tailed)
+            inference_available = bool(nperm)
 
             # optional FDR across pixels for THIS metabolite within this sample
             if fdr_on_local_p:
@@ -1447,15 +1584,17 @@ def local_moran_univariate_summary_per_sample(
                 sample=sample,
                 x_var=c,
                 n=n,
-                n_sig=n_sig,
-                frac_sig=n_sig / n if n else np.nan,
-                n_sig_HH=hh, n_sig_LH=lh, n_sig_LL=ll, n_sig_HL=hl,
-                frac_sig_HH=hh / n if n else np.nan,
+                n_sig=n_sig if inference_available else np.nan,
+                frac_sig=n_sig / n if n and inference_available else np.nan,
+                n_sig_HH=hh if inference_available else np.nan, n_sig_LH=lh if inference_available else np.nan,
+                n_sig_LL=ll if inference_available else np.nan, n_sig_HL=hl if inference_available else np.nan,
+                frac_sig_HH=hh / n if n and inference_available else np.nan,
                 mean_I_local=float(np.nanmean(ml.Is)),
                 mean_I_local_sig=float(np.nanmean(np.where(sig, ml.Is, np.nan))) if n_sig else np.nan,
                 weights_type=wmeta.get("type"),
                 weights_param=wmeta.get("threshold", wmeta.get("k")),
-                permutations=permutations or 0,
+                permutations=nperm, seed=seed, p_source=actual_p_source,
+                two_tailed=two_tailed, inference_available=inference_available,
                 alpha=alpha,
                 fdr_on_local_p=fdr_on_local_p,
             ))
@@ -1478,6 +1617,8 @@ def local_moran_bivariate_summary_per_sample(
     knn_k: int = 8,
     binary: bool = True,
     permutations: Optional[int] = None,
+    seed: int = 0,
+    two_tailed: bool = True,
     alpha: float = 0.05,
     fdr_on_local_p: bool = True,
     pixel_out_dir: Optional[str] = None,   # if set, write per-pixel CSVs here
@@ -1509,21 +1650,22 @@ def local_moran_bivariate_summary_per_sample(
         n_pairs = len(pairs)
         for i, (a, b) in enumerate(pairs, 1):
             print(f"  [local bv moran]  {sample}  {i}/{n_pairs}: {a} ~ {b}", flush=True)
-            xv = g[a].to_numpy(float)
-            yv = g[b].to_numpy(float)
-            if np.nanstd(xv) == 0 or np.nanstd(yv) == 0:
+            valid = np.isfinite(g[[a, b]].to_numpy(float)).all(axis=1)
+            gv = g.loc[valid]
+            xv, yv = gv[a].to_numpy(float), gv[b].to_numpy(float)
+            if len(gv) < 4 or np.std(xv) == 0 or np.std(yv) == 0:
                 continue
-            xv = np.nan_to_num(xv, nan=np.nanmean(xv))
-            yv = np.nan_to_num(yv, nan=np.nanmean(yv))
+            wp, wmeta = build_weights(gv[[x_col, y_col]].to_numpy(float), wtype=wtype,
+                threshold=threshold, threshold_multiplier=threshold_multiplier,
+                knn_k=min(knn_k, len(gv)-1), binary=binary, cache_dir=cache_dir)
 
-            ml = Moran_Local_BV(xv, yv, w, permutations=permutations) if permutations else Moran_Local_BV(xv, yv, w)
+            nperm = permutation_count(permutations)
+            ml = Moran_Local_BV(xv, yv, wp, permutations=nperm,
+                                seed=stable_seed(seed, sample, a, b, "local_bv"),
+                                keep_simulations=False, n_jobs=1)
 
-            pvals = getattr(ml, "p_sim", None) if permutations else None
-            if pvals is None:
-                pvals = getattr(ml, "p_z_sim", None)
-            if pvals is None:
-                pvals = getattr(ml, "p_norm", None)
-            pvals = np.asarray(pvals, dtype=float) if pvals is not None else np.full_like(ml.Is, np.nan, dtype=float)
+            pvals, actual_p_source = local_p_values(ml, nperm, "p_sim", two_tailed)
+            inference_available = bool(nperm)
 
             if fdr_on_local_p:
                 qvals = bh_fdr(pvals)
@@ -1545,19 +1687,24 @@ def local_moran_bivariate_summary_per_sample(
                 fpath = os.path.join(pixel_out_dir, fname)
 
                 pix_ids = (
-                    g[pixel_index_col].to_numpy() if pixel_index_col and pixel_index_col in g.columns
-                    else g.index.to_numpy()
+                    gv[pixel_index_col].to_numpy() if pixel_index_col and pixel_index_col in g.columns
+                    else gv.index.to_numpy()
                 )
                 pixel_df = pd.DataFrame({
                     "pixel_idx":     pix_ids,
                     "sample":        sample,
-                    "x":             g[x_col].to_numpy(),
-                    "y":             g[y_col].to_numpy(),
+                    "x":             gv[x_col].to_numpy(),
+                    "y":             gv[y_col].to_numpy(),
                     "metA":          a,
                     "metB":          b,
                     "local_I":       ml.Is,
                     "p_val":         pvals,
-                    "sig":           sig,
+                    "sig":           sig if inference_available else pd.array([pd.NA] * len(sig), dtype="boolean"),
+                    "inference_available": inference_available,
+                    "p_source": actual_p_source,
+                    "permutations": nperm,
+                    "seed": seed,
+                    "two_tailed": two_tailed,
                     "quadrant":      q,
                     "quadrant_label": [_quadrant_labels.get(qi, "NS") for qi in q],
                     "is_HH":         q == 1,
@@ -1571,13 +1718,14 @@ def local_moran_bivariate_summary_per_sample(
                 x_var=a,
                 y_var=b,
                 n=n,
-                n_sig=n_sig,
-                frac_sig=n_sig / n if n else np.nan,
+                n_sig=n_sig if inference_available else np.nan,
+                frac_sig=n_sig / n if n and inference_available else np.nan,
                 mean_I_local=float(np.nanmean(ml.Is)),
                 mean_I_local_sig=float(np.nanmean(np.where(sig, ml.Is, np.nan))) if n_sig else np.nan,
                 weights_type=wmeta.get("type"),
                 weights_param=wmeta.get("threshold", wmeta.get("k")),
-                permutations=permutations or 0,
+                permutations=nperm, seed=seed, p_source=actual_p_source,
+                two_tailed=two_tailed, inference_available=inference_available,
                 alpha=alpha,
                 fdr_on_local_p=fdr_on_local_p,
             ))
@@ -1625,20 +1773,30 @@ def _plot_points(ax, x, y, max_points=30000, title=None):
     if title:
         ax.set_title(title)
 
-def qc_plot_roi_overlay(sdata, pixels, sample, roi_shapes, out_png, max_points=30000):
+def _qc_grid_name(sdata, sample, grid_name=None):
+    if grid_name is not None:
+        if grid_name not in sdata.shapes:
+            raise ValueError(f"QC grid not found: {grid_name}")
+        return grid_name
+    candidates = [k for k in sdata.shapes if k.startswith(sample) and "grid" in k.lower()]
+    if len(candidates) != 1:
+        raise ValueError(f"QC requires an explicit grid for {sample}: {candidates}")
+    return candidates[0]
+
+
+def qc_plot_roi_overlay(sdata, pixels, sample, roi_shapes, out_png, max_points=30000, grid_name=None):
     roi_name = next((k for k in roi_shapes if k.startswith(sample)), roi_shapes[0])
 
     # Transform ROI polygons into the sample's coordinate system (physical space)
     roi_gdf_t = sd.transform(sdata.shapes[roi_name], to_coordinate_system=sample)
 
     # Transform DESI grid into the same coordinate system for pixel positions
-    grid_name = next(
-        (k for k in sdata.shapes.keys() if k.startswith(sample) and "grid" in k.lower()),
-        None,
-    )
+    grid_name = _qc_grid_name(sdata, sample, grid_name)
     g = pixels.loc[pixels["sample"] == sample]
     if grid_name is not None:
         grid_t = sd.transform(sdata.shapes[grid_name], to_coordinate_system=sample)
+        if "obs_name" in g:
+            grid_t = grid_t.loc[grid_t.index.astype(str).isin(g["obs_name"].astype(str))]
         px = grid_t.geometry.centroid.x.to_numpy()
         py = grid_t.geometry.centroid.y.to_numpy()
     else:
@@ -1666,12 +1824,9 @@ def qc_plot_roi_overlay(sdata, pixels, sample, roi_shapes, out_png, max_points=3
     plt.close(fig)
 
 def qc_plot_cell_overlay(sdata, pixels, sample, cell_shape_name, out_png, max_points=30000, n_cells=2000,
-                         roi_shapes=None, pixels_before_crop=None):
+                         roi_shapes=None, pixels_before_crop=None, grid_name=None):
     # Transform DESI grid to physical CS
-    grid_name = next(
-        (k for k in sdata.shapes.keys() if k.startswith(sample) and "grid" in k.lower()),
-        None,
-    )
+    grid_name = _qc_grid_name(sdata, sample, grid_name)
     g = pixels.loc[pixels["sample"] == sample]
     if grid_name is not None:
         grid_t = sd.transform(sdata.shapes[grid_name], to_coordinate_system=sample)
@@ -1681,7 +1836,7 @@ def qc_plot_cell_overlay(sdata, pixels, sample, cell_shape_name, out_png, max_po
         # Cropped set: only pixels whose obs_name is in the (already-cropped) pixels table
         # (grid index = obs_name; pixel_id is composite sample__obs_name)
         keep_obs = set(g["obs_name"].astype(str).tolist()) if "obs_name" in g.columns else None
-        if keep_obs is not None and pixels_before_crop is not None:
+        if keep_obs is not None:
             obs_idx = grid_t.index.astype(str)
             mask = np.isin(obs_idx, list(keep_obs))
             px = px_all[mask]
@@ -1761,3 +1916,343 @@ def qc_plot_cell_overlay(sdata, pixels, sample, cell_shape_name, out_png, max_po
 
     fig.savefig(out_png, dpi=200, bbox_inches="tight")
     plt.close(fig)
+
+# ----------------------------
+# Gene expression -> pixel features
+# ----------------------------
+
+def pixel_gene_features(
+    pixels_df: pd.DataFrame,
+    pixel_cell: pd.DataFrame,
+    cell_meta: pd.DataFrame,
+    gene_adata,
+    gene_subset: Optional[Sequence[str]] = None,
+    agg: str = "mean",
+    prefix: str = "GENE__",
+) -> Tuple[pd.DataFrame, List[str]]:
+    """Aggregate per-cell gene expression onto DESI pixels.
+
+    Reuses the pixel->cell mapping already built for cell-type features, so a
+    pixel's gene values come from exactly the cells that produced its CELL__*
+    columns. cell_meta must carry a 'cell_id' column whose values match
+    gene_adata.obs_names.
+
+    agg is "mean" (average across the cells in the pixel) or "sum" (total).
+    Pixels with no assigned cell get 0.
+    """
+    if pixel_cell.empty or "cell_id" not in cell_meta.columns:
+        return pixels_df, []
+
+    keys = cell_join_keys(pixel_cell, cell_meta)
+    id_map = cell_meta[keys + ["cell_id"]]
+    merged = pixel_cell.merge(id_map, on=keys, how="left", validate="many_to_one").dropna(subset=["cell_id"])
+    if merged.empty:
+        return pixels_df, []
+
+    obs = pd.Index(gene_adata.obs_names.astype(str))
+    if not obs.is_unique:
+        raise ValueError("Legacy gene mapper requires globally unique cell_id; use the spatial mapper for sample-local IDs")
+    pos = obs.get_indexer(pd.Index(merged["cell_id"].astype(str)))
+    ok = pos >= 0
+    n_missing = int((~ok).sum())
+    if n_missing:
+        print(f"[gene] {n_missing:,}/{len(pos):,} pixel-cell links have no row in the gene table")
+    if not ok.any():
+        print("[gene] no cell_id overlap between cell shapes and gene table - skipping")
+        return pixels_df, []
+
+    var_names = [str(v) for v in gene_adata.var_names]
+    if gene_subset:
+        wanted = [str(g) for g in gene_subset]
+        missing = [g for g in wanted if g not in var_names]
+        if missing:
+            print(f"[gene] requested genes not present in table: {missing}")
+        cols_idx = [var_names.index(g) for g in wanted if g in var_names]
+    else:
+        cols_idx = list(range(len(var_names)))
+    if not cols_idx:
+        print("[gene] no usable genes after subsetting - skipping")
+        return pixels_df, []
+    use_names = [var_names[i] for i in cols_idx]
+
+    if agg not in ("mean", "sum"):
+        raise ValueError(f"gene agg must be 'mean' or 'sum', got {agg!r}")
+
+    X = gene_adata.X
+    X = X.toarray() if hasattr(X, "toarray") else np.asarray(X)
+    expr = pd.DataFrame(
+        np.asarray(X[pos[ok]][:, cols_idx], dtype=float),
+        columns=[f"{prefix}{n}" for n in use_names],
+    )
+    expr["pixel_id"] = merged.loc[ok, "pixel_id"].to_numpy()
+    per_pixel = expr.groupby("pixel_id").agg(agg)
+
+    out = pixels_df.join(per_pixel, how="left")
+    gene_cols = list(per_pixel.columns)
+    out[gene_cols] = out[gene_cols].fillna(0.0).astype(float)
+
+    n_cov = int((out[gene_cols].abs().sum(axis=1) > 0).sum())
+    print(f"[gene] added {len(gene_cols)} {prefix}* columns (agg={agg}); "
+          f"{n_cov:,}/{len(out):,} pixels carry non-zero expression")
+    return out, gene_cols
+
+
+def pixel_gene_features_spatial(
+    sdata,
+    pixels_df: pd.DataFrame,
+    pixel_xy: pd.DataFrame,
+    gene_table: str,
+    gene_subset: Optional[Sequence[str]] = None,
+    agg: str = "mean",
+    prefix: str = "GENE__",
+) -> Tuple[pd.DataFrame, List[str]]:
+    """Aggregate per-cell gene expression onto DESI pixels by position.
+
+    Each row of ``gene_table`` belongs to a cell shape (spatialdata region_key +
+    instance_key). Per sample, the cells of that sample's region are put into
+    the shared coordinate system and assigned to the pixel that contains them
+    (nearest pixel centre within 0.75 pixel: an approximation, not exact polygon
+    containment). A pixel's value is the mean (or sum) over assigned cells;
+    pixels without cells are NA, and QC__n_cells records actual assigned cells.
+
+    ``pixel_xy``: DataFrame indexed like ``pixels_df`` with x, y in the sample's
+    own coordinate system (the one the cell shapes are registered to).
+
+    Matching by position avoids two traps: gene tables whose row names repeat
+    across sections, and cell-type shapes that list the same cells in a
+    different order from the gene shapes.
+    """
+    from scipy import sparse
+    from scipy.spatial import cKDTree
+
+    ad = sdata.tables[gene_table]
+    attrs = ad.uns.get("spatialdata_attrs", {}) or {}
+    rk, ik = attrs.get("region_key"), attrs.get("instance_key")
+    regions = attrs.get("region")
+    regions = [regions] if isinstance(regions, str) else list(regions or [])
+    if rk not in ad.obs.columns or ik not in ad.obs.columns or not regions:
+        print(f"[gene] '{gene_table}' has no region/instance annotation - cannot place cells; skipping genes")
+        return pixels_df, []
+
+    var_names = [str(v) for v in ad.var_names]
+    if gene_subset:
+        missing = [g for g in gene_subset if str(g) not in var_names]
+        if missing:
+            print(f"[gene] requested genes not present in table: {missing}")
+        cols_idx = [var_names.index(str(g)) for g in gene_subset if str(g) in var_names]
+    else:
+        cols_idx = list(range(len(var_names)))
+    if not cols_idx:
+        print("[gene] no usable genes after subsetting - skipping")
+        return pixels_df, []
+    if agg not in ("mean", "sum"):
+        raise ValueError(f"gene agg must be 'mean' or 'sum', got {agg!r}")
+    names = [f"{prefix}{var_names[i]}" for i in cols_idx]
+
+    X = ad.X
+    X = X.tocsr() if sparse.issparse(X) else sparse.csr_matrix(np.asarray(X, dtype=float))
+    X = X[:, cols_idx]
+    reg_all = ad.obs[rk].astype(str).to_numpy()
+
+    out = pd.DataFrame(np.nan, index=pixels_df.index, columns=names)
+    qc = pd.DataFrame(np.nan, index=pixels_df.index, columns=["QC__n_cells", "QC__gene_sum"])
+    for sample in pixels_df["sample"].unique():
+        cand = [r for r in regions if str(r).startswith(str(sample)) and r in sdata.shapes]
+        if not cand:
+            print(f"[gene] {sample}: no gene cell region for this sample - left at 0")
+            continue
+        region = sorted(cand, key=len)[0]
+        rows = np.where(reg_all == region)[0]
+        shp = sdata.shapes[region]
+        inst = ad.obs[ik].to_numpy()[rows]
+        pos = pd.Index(shp.index).get_indexer(inst)
+        if (pos < 0).any():
+            pos = pd.Index(shp.index.astype(str)).get_indexer(inst.astype(str))
+        ok = pos >= 0
+        geom = shp.geometry.iloc[pos[ok]]
+        cxy = np.c_[geom.centroid.x.to_numpy(float), geom.centroid.y.to_numpy(float)]
+        m, cs = grid_affine_to_cs(sdata, region, prefer_cs=str(sample))
+        cxy = np.c_[cxy, np.ones(len(cxy))] @ m.T
+        pid = pixels_df.index[pixels_df["sample"] == sample]
+        pxy = pixel_xy.reindex(pid)[["x", "y"]].to_numpy(float)
+        good = np.isfinite(pxy).all(axis=1)
+        pid, pxy = pid[good], pxy[good]
+        if len(pxy) < 2 or not len(cxy):
+            continue
+        sp = _median_spacing(pxy)
+        d, j = cKDTree(pxy).query(cxy[:, :2])
+        inside = d <= 0.75 * sp
+        cell_rows = rows[ok][inside]
+        A = sparse.csr_matrix((np.ones(inside.sum()), (j[inside], np.arange(inside.sum()))),
+                              shape=(len(pid), inside.sum()))
+        S = (A @ X[cell_rows]).toarray()
+        n = np.asarray(A.sum(axis=1)).ravel()
+        V = S / np.maximum(n, 1)[:, None] if agg == "mean" else S
+        V[n == 0] = np.nan
+        out.loc[pid, names] = V
+        qc.loc[pid, "QC__n_cells"] = n
+        qc.loc[pid, "QC__gene_sum"] = S.sum(axis=1)
+        print(f"[gene] {sample}: {inside.sum():,}/{len(rows):,} cells of '{region}' placed in "
+              f"{int((n > 0).sum()):,}/{len(pid):,} pixels (median {np.median(n[n > 0]) if (n > 0).any() else 0:.0f} cells per pixel)")
+    res = pixels_df.join(out).join(qc)
+    print(f"[gene] added {len(names)} {prefix}* columns (agg={agg}, every cell in its containing pixel)")
+    return res, names
+
+
+# ----------------------------
+# Merge acquisitions on a shared pixel lattice
+# ----------------------------
+
+def grid_affine_to_cs(sdata, grid_name: str, prefer_cs: Optional[str] = None):
+    """3x3 affine taking a grid's raw x/y into a shared coordinate system.
+
+    Require the requested common coordinate system, or an unambiguous single
+    registered system. Never silently switch acquisitions to different systems.
+    Returns (matrix, cs_name). Coordinate units still require acquisition QC.
+    """
+    from spatialdata.transformations import get_transformation
+    tr = get_transformation(sdata.shapes[grid_name], get_all=True) or {}
+    if not tr:
+        raise ValueError(f"{grid_name}: no registered coordinate system")
+    if prefer_cs is not None:
+        if prefer_cs not in tr:
+            raise ValueError(f"{grid_name}: requested common coordinate system {prefer_cs!r} is absent; available: {list(tr)}")
+        cs = prefer_cs
+    elif len(tr) == 1:
+        cs = next(iter(tr))
+    else:
+        raise ValueError(f"{grid_name}: select one explicit common coordinate system from {list(tr)}")
+    m = np.asarray(tr[cs].to_affine_matrix(input_axes=("x", "y"), output_axes=("x", "y")), float)
+    return m, cs
+
+
+def _median_spacing(xy: np.ndarray) -> float:
+    from scipy.spatial import cKDTree
+    if len(xy) < 2:
+        return 1.0
+    return float(np.median(cKDTree(xy).query(xy, k=2)[0][:, 1]))
+
+
+def merge_pixel_tables(
+    tables: Sequence[Tuple[str, pd.DataFrame]],
+    join: str = "inner",
+    decimals: int = 3,
+    allow_raw_lattice: bool = False,
+) -> pd.DataFrame:
+    """Merge pixel tables from separate acquisitions of one tissue (e.g. DESI neg + pos).
+
+    The first entry is the primary: its pixel_id index, obs_name, Pixel_num and x/y
+    survive, and later tables contribute only their measurement columns.
+
+    When every table carries ``_xt``/``_yt`` (pixel centres in a coordinate system
+    shared by all acquisitions - see grid_affine_to_cs) the match is spatial, per
+    sample: a secondary acquisition at the same or finer resolution is averaged
+    into the primary pixel that contains each of its pixel centres (nearest primary
+    centre, within 0.75 primary pixel); a coarser one gives each primary pixel the
+    value of the nearest secondary pixel (within 0.75 secondary pixel). Acquisitions
+    rarely share a lattice - different pixel size, origin or rotation - so this is
+    the default whenever coordinates are available.
+
+    Without shared coordinates, fail unless the caller explicitly confirms a
+    shared raw lattice with allow_raw_lattice=True (exploratory legacy mode).
+
+    join is "inner" (keep pixels present in every acquisition) or "left" (keep
+    all primary pixels, NaN elsewhere).
+    """
+    if not tables:
+        raise ValueError("merge_pixel_tables: no tables given")
+    if join not in ("inner", "left"):
+        raise ValueError(f"join must be 'inner' or 'left', got {join!r}")
+
+    meta_cols = {"x", "y", "sample", "obs_name", "Pixel_num", "pixel_id", "_xt", "_yt"}
+    spatial = all({"_xt", "_yt"} <= set(df.columns) for _, df in tables)
+    if not spatial and not allow_raw_lattice:
+        raise ValueError("Acquisition merging requires registered shared coordinates; raw x/y equality does not establish alignment")
+    if spatial:
+        from scipy.spatial import cKDTree
+        prim_name, prim = tables[0]
+        out = prim.copy()
+        n_prim_vals = len([c for c in out.columns if c not in meta_cols])
+        print(f"[merge] primary '{prim_name}': {len(out):,} pixels, {n_prim_vals} measurement columns "
+              f"(spatial match in the shared coordinate system)")
+        for name, df in tables[1:]:
+            val_cols = [c for c in df.columns if c not in meta_cols]
+            clash = [c for c in val_cols if c in out.columns]
+            other = df.rename(columns={c: f"{c}__{name}" for c in clash})
+            if clash:
+                print(f"[merge] '{name}': {len(clash)} clashing column names suffixed with __{name}")
+            val_cols = [f"{c}__{name}" if c in clash else c for c in val_cols]
+            pieces = []
+            for s in out["sample"].unique():
+                P = out[out["sample"] == s]
+                S = other[other["sample"] == s]
+                if P.empty or S.empty:
+                    continue
+                pxy = P[["_xt", "_yt"]].to_numpy(float)
+                sxy = S[["_xt", "_yt"]].to_numpy(float)
+                sp_p, sp_s = _median_spacing(pxy), _median_spacing(sxy)
+                if sp_s <= 1.05 * sp_p:
+                    d, i = cKDTree(pxy).query(sxy)
+                    ok = d <= 0.75 * sp_p
+                    vals = S.loc[ok, val_cols].copy()
+                    vals.index = P.index[i[ok]]
+                    agg = vals.groupby(level=0).mean()
+                    per = np.bincount(i[ok], minlength=len(P))
+                    how = f"{per[per > 0].mean():.1f} {name} pixels averaged per pixel"
+                else:
+                    d, i = cKDTree(sxy).query(pxy)
+                    ok = d <= 0.75 * sp_s
+                    agg = S.iloc[i[ok]][val_cols].copy()
+                    agg.index = P.index[ok]
+                    how = f"nearest {name} pixel"
+                pieces.append(agg)
+                print(f"[merge] '{name}' {s}: pixel spacing primary {sp_p:.1f} vs {name} {sp_s:.1f} "
+                      f"(shared units); {len(agg):,}/{len(P):,} primary pixels matched, {how}")
+            agg_all = pd.concat(pieces) if pieces else pd.DataFrame(columns=val_cols)
+            before = len(out)
+            out = out.join(agg_all, how=join)
+            print(f"[merge] '{name}': {len(df):,} pixels, {len(val_cols)} measurement columns "
+                  f"-> {join} join {before:,} -> {len(out):,}")
+        out = out.drop(columns=["_xt", "_yt"])
+        out.index.name = "pixel_id"
+        if out.empty:
+            raise ValueError("merge_pixel_tables produced an empty table - the acquisitions do not overlap "
+                             "in the shared coordinate system.")
+        return out
+
+    print("[merge] WARNING: no shared coordinates - joining on raw grid x/y, which is only right if the "
+          "acquisitions share one pixel lattice")
+
+    prim_name, prim = tables[0]
+    out = prim.reset_index()
+    out["_kx"] = out["x"].astype(float).round(decimals)
+    out["_ky"] = out["y"].astype(float).round(decimals)
+    n_prim_vals = len([c for c in out.columns if c not in meta_cols and not c.startswith("_k")])
+    print(f"[merge] primary '{prim_name}': {len(out):,} pixels, {n_prim_vals} measurement columns")
+
+    for name, df in tables[1:]:
+        other = df.reset_index()
+        other["_kx"] = other["x"].astype(float).round(decimals)
+        other["_ky"] = other["y"].astype(float).round(decimals)
+        val_cols = [c for c in other.columns if c not in meta_cols and not c.startswith("_k")]
+
+        clash = [c for c in val_cols if c in out.columns]
+        if clash:
+            ren = {c: f"{c}__{name}" for c in clash}
+            other = other.rename(columns=ren)
+            val_cols = [ren.get(c, c) for c in val_cols]
+            print(f"[merge] '{name}': {len(clash)} clashing column names suffixed with __{name}")
+
+        keep = other[["sample", "_kx", "_ky"] + val_cols].drop_duplicates(["sample", "_kx", "_ky"])
+        before = len(out)
+        out = out.merge(keep, on=["sample", "_kx", "_ky"], how=join)
+        print(f"[merge] '{name}': {len(df):,} pixels, {len(val_cols)} measurement columns "
+              f"-> {join} join {before:,} -> {len(out):,}")
+
+    out = out.drop(columns=["_kx", "_ky"]).set_index("pixel_id")
+    if out.empty:
+        raise ValueError(
+            "merge_pixel_tables produced an empty table - the acquisitions share no pixel "
+            "coordinates. Check they are in the same coordinate system and on the same lattice."
+        )
+    return out

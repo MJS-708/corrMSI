@@ -1,18 +1,18 @@
 # =============================================================================
-# corrMSI — FOCUSED LISA example config (hypothesis-driven, no cell mapping)
+# corrMSI — FOCUSED LISA processing config (hypothesis-driven, no cell mapping)
 # -----------------------------------------------------------------------------
 # Narrower follow-up analysis: ROI + correlations + LOCAL Moran only, with
 # explicit pair_subset lists. Global Moran, cell mapping, and hotspot
 # neighbourhood profiling are switched off.
 #
-# Typical use: you've run example_exploratory.yaml, identified a small set of
+# Typical use: you've run processing_example.yaml, identified a small set of
 # metabolite / metabolite and metabolite / ROI relationships worth mapping at
 # per-pixel resolution, and now want just those LISA maps for a specific
 # study design (here: Ctrl vs Treated samples collapsed into shared ROI groups
 # via roi_group_regex).
 #
 # Usage:
-#   python run_desi_from_config.py configs/example_focused_lisa.yaml
+#   corrmsi.bat processing <dataset>_processing.yaml
 # =============================================================================
 
 io:

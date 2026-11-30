@@ -4,3 +4,13 @@ __pycache__/
 *.ipynb
 *.docx
 outputs/
+
+# corrMSI runtime and local review files
+.test-output/
+.runtime_cache/
+*.Rhistory
+.RData
+Rplots.pdf
+
+# local working files kept beside the package (figures, old notebooks/outputs)
+_local/

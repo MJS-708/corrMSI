@@ -1,0 +1,130 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><style>body{font:15px/1.5 Arial,sans-serif;color:#203b4b;max-width:1200px;margin:30px auto;padding:0 20px}h1{font-size:28px}h2{font-size:22px;margin-top:28px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px;border:1px solid #dce3e7;text-align:left;vertical-align:top}th{background:#edf3f6}pre{background:#f3f5f6;padding:13px;overflow:auto}code{font-size:12px}a{color:#226b99}@media print{body{font-size:10pt;margin:0}table{font-size:8pt}pre{white-space:pre-wrap}}</style>
+<h1 id="corrmsi-handover-for-software-collaboration">corrMSI — handover
+for software collaboration</h1>
+<p>24 November 2026</p>
+<p>The revision consolidates the audited Python pipeline fixes, the
+multiscale spatial-analysis report and a repeatable launch workflow. The
+main question is whether challenge changes an individual metabolite’s
+spatial organisation, while separating amount, detected area and
+connected bright-region structure.</p>
+<p>The numerical changes correct identity, geometry, missing-data and
+spatial-weight problems that can affect biological interpretation. They
+were prepared from the existing working files, which already contained
+uncommitted changes; the baseline is not Git HEAD. The installation
+package preserves those files before applying the revision. No commit,
+reset, merge, push or message to collaborators is performed
+automatically.</p>
+<h2 id="main-implementation-changes">Main implementation changes</h2>
+<ul>
+<li>Python helpers preserve ROI holes/components, use sample-aware cell
+identity, correct full-grid spacing and nearest-edge halo logic,
+validate coordinate systems and use finite cases without mean
+filling.</li>
+<li>The runner applies one independent tissue mask before analytical
+outputs, exports actual assigned-cell counts separately from panel-RNA
+counts, protects previous results and records provenance. Publication
+presets use assigned-pixel cell counts; radius features remain a
+documented legacy alternative.</li>
+<li>Permutations, seeds and tail conventions are explicit. The doubled
+smaller-tail conversion is tested against ESDA 2.8.1; do not upgrade the
+library without revalidating its alternative/p-value API.</li>
+<li>Pixel correlations are descriptive by default.
+<code>biological_summary.py</code> performs independent donor/animal
+mean-intensity comparisons after equal section weighting. It uses log2
+signal and must not be reused blindly for Moran’s I.</li>
+<li><code>report/spatial_structure.R</code> adds masked
+distance-band/cumulative Moran profiles, calibrated extent,
+concentration and connected-region metrics, raw-metric treatment
+contrasts and separate BH families. It supports donor/animal, ROI and
+pixel contributions. Biological inference is the default; selected-point
+independence is explicit and exploratory.</li>
+<li><code>report/spatial_reading_guide.R</code> and the Rmd explain the
+calculations and denominators. Display conversion to percent does not
+change stored fractions or inference. Uniform fields, missing
+calibration, censored range and insufficient replication are handled
+explicitly.</li>
+<li>The launcher separates preview, pipeline and report modes, resolves
+input paths, freezes a per-run config, selects new output directories
+and records logs/manifests. It checks required masks before expensive
+processing and checks a masked source manifest when a report asserts
+mask verification.</li>
+</ul>
+<p>The complete <a href="ALL_CHANGES.html">file/change/reason/impact
+table</a> is supplied as HTML, Markdown and CSV. <a
+href="SETTINGS.html">Settings</a> distinguishes Python weights, cell/ROI
+halos and R physical-distance bands; these are separate parameters.</p>
+<h2 id="running-the-revision">Running the revision</h2>
+<p>From the corrMSI folder:</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="op">.</span>\run_corrmsi<span class="op">.</span><span class="fu">bat</span> <span class="op">-</span>Mode check <span class="op">-</span>Study <span class="op">&lt;</span>study<span class="op">&gt;</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="op">.</span>\run_corrmsi<span class="op">.</span><span class="fu">bat</span> <span class="op">-</span>Mode preview <span class="op">-</span>Study <span class="op">&lt;</span>study<span class="op">&gt;</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="op">.</span>\run_corrmsi<span class="op">.</span><span class="fu">bat</span> <span class="op">-</span>Mode tests</span></code></pre></div>
+<p>For corrected data, edit
+<code>configs/studies/&lt;study&gt;/pipeline.yaml</code>, supply the
+real independent mask and verify acquisition scale. Run pipeline mode,
+then pass its <code>analysis</code> directory to report mode with
+<code>-InputDir</code>. Configure biological identities in
+<code>sample_metadata.csv</code>. The classic Python and Rscript
+entrypoints remain available. <code>START_HERE.html</code> contains the
+operator walkthrough.</p>
+<h2 id="validation-and-current-limits">Validation and current
+limits</h2>
+<p>The consolidated release has been exercised through the launcher: 24
+focused Python numerical/identity regressions, eight new operational
+tests, 63 R spatial checks, a tiny real SpatialData masked integration
+run, a reading-guide check and a full synthetic Rmd render. Reports from
+earlier exports also render end to end. These checks verify software
+behaviour and output populations; they do not constitute a corrected
+production cohort analysis.</p>
+<p>The original notebooks are preserved as provenance. Helper
+corrections intentionally depart from reproduced legacy defects;
+notebook code/output cells have not been synchronised. When returning to
+notebooks, import the corrected functions and explicit masks/metadata
+rather than copying old implementations back. See
+<code>NOTEBOOK_SYNC.md</code>.</p>
+<p>The immediate data work is independent tissue masks, verified
+biological IDs, acquisition pitch mapping and registration QC. Pilot
+sections and a larger cohort are separate datasets; the cohort’s
+co-registration is incomplete. Several acquisitions of one donor’s
+section (merged and native polarity) do not add biological
+replication.</p>
+<p>Before publication, assess grid/mask/density and signal-to-noise
+sensitivity, especially possible collapse, inflammatory or other
+abnormal histology. A bright region is not a histological diagnosis.
+Retain the ambiguity of isobaric channels (e.g. PGE2/PGD2).
+Same/adjacent sections, circular cell-radius approximations and
+nearest-centre gene placement limit cellular-source claims. The Python
+halo QC currently has a scalar physical pitch while the R structure
+module supports per-sample pitch; mixed-pitch acquisition comparisons
+need explicit harmonization or splitting.</p>
+<p>The tested core environment is Python 3.11.14, spatialdata 0.5.0,
+zarr 2.18.7, ESDA 2.8.1 and R 4.6.2 on Windows. Complete tested versions
+are in <code>environment_tested.json</code>;
+<code>requirements-tested.txt</code> is a pinned core list, not a full
+cross-platform solver lock. No environment was upgraded.</p>
+<h2 id="review-integration-priorities">Review / integration
+priorities</h2>
+<ol type="1">
+<li>Review the supplied patch against the actual pre-install working
+snapshot, including the formerly untracked report code. Decide
+commits/branching with the owner; the live Git index is left
+untouched.</li>
+<li>Review effect estimands, small-n uncertainty and the distinction
+between map randomization and biological treatment inference.</li>
+<li>Reconcile notebook prototypes with corrected library behaviour;
+consider migrating the general reusable R methods into a package/module
+with smaller report responsibilities.</li>
+<li>Validate a complete masked, registered cohort run with known
+acquisition supports. Quantify registration uncertainty and retain
+independent histology labels.</li>
+<li>Extend performance validation for large pixel-level views; display
+thinning does not reduce the underlying point-level calculation
+population.</li>
+</ol>
+<p>The installation and cleanup plan is reversible. Original working
+files, notebooks, generated checkpoints and prior outputs remain
+recoverable; <a href="VALIDATION_AND_ROLLBACK.html">validation and
+rollback</a> explains the records. The collaborator ZIP contains
+reviewed source and docs, not the private full working-folder backup or
+research data.</p>
+</html>

@@ -1,0 +1,265 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><style>body{font:15px/1.5 Arial,sans-serif;color:#203b4b;max-width:1200px;margin:30px auto;padding:0 20px}h1{font-size:28px}h2{font-size:22px;margin-top:28px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px;border:1px solid #dce3e7;text-align:left;vertical-align:top}th{background:#edf3f6}pre{background:#f3f5f6;padding:13px;overflow:auto}code{font-size:12px}a{color:#226b99}@media print{body{font-size:10pt;margin:0}table{font-size:8pt}pre{white-space:pre-wrap}}</style>
+<h1 id="all-corrmsi-changes">All corrMSI changes</h1>
+<p>This table covers the reviewed numerical/report changes and the
+operating-workflow consolidation. The pre-install baseline is the
+existing dirty working copy, not Git HEAD. Old notebooks and published
+outputs do not update automatically.</p>
+<table>
+<colgroup>
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+</colgroup>
+<thead>
+<tr>
+<th>Area</th>
+<th>Files</th>
+<th>What changed</th>
+<th>Why</th>
+<th>Impact</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ROI geometry</td>
+<td>desi_spatial_helpers.py</td>
+<td>Preserve interior holes and all polygon components.</td>
+<td>Exterior-only/largest-piece conversion changed anatomy.</td>
+<td>ROI inclusion and region statistics can change; re-export old
+results.</td>
+</tr>
+<tr>
+<td>Cell identity</td>
+<td>publication_utils.py; desi_spatial_helpers.py;
+run_desi_from_config.py</td>
+<td>Use sample + local cell index; validate joins.</td>
+<td>Local IDs repeat between samples.</td>
+<td>Prevents cross-section cell/gene mixing and ambiguous many-to-many
+joins.</td>
+</tr>
+<tr>
+<td>Cell coverage</td>
+<td>publication_utils.py; publication configs</td>
+<td>Count typed cells in their assigned pixels by default; export
+links.</td>
+<td>Small cells may not intersect a pixel centre under radius
+containment.</td>
+<td>CELL features become explicit counts with centroid assignment;
+legacy radius mode remains available.</td>
+</tr>
+<tr>
+<td>Cell halo geometry</td>
+<td>desi_spatial_helpers.py</td>
+<td>Find the nearest eligible effective cell edge, not just the nearest
+centroid.</td>
+<td>The closest centroid need not have the closest edge.</td>
+<td>Changes proximity/halo features; circular effective-radius
+approximation remains.</td>
+</tr>
+<tr>
+<td>Spacing and caches</td>
+<td>desi_spatial_helpers.py</td>
+<td>Query sampled points against the full grid; version weight-cache
+identity.</td>
+<td>Thinned-grid neighbour estimates inflated spacing.</td>
+<td>Corrects distance checks and prevents reuse of old spacing
+caches.</td>
+</tr>
+<tr>
+<td>Analysis population</td>
+<td>publication_utils.py; run_desi_from_config.py</td>
+<td>Apply one independent upstream tissue mask and retain an inclusion
+ledger.</td>
+<td>Different output populations and gene-positivity masks bias
+comparisons.</td>
+<td>Every analytical export uses the same retained pixels; report-side
+masks are rejected.</td>
+</tr>
+<tr>
+<td>Missing measurements</td>
+<td>desi_spatial_helpers.py</td>
+<td>Rebuild weights on finite complete cases; remove mean
+imputation.</td>
+<td>Filling missing values manufactured spatial structure.</td>
+<td>I/p-values may change; zero-variance/no-neighbour cases remain
+undefined.</td>
+</tr>
+<tr>
+<td>Cells versus panel RNA</td>
+<td>run_desi_from_config.py; spatial_report.Rmd</td>
+<td>Export actual QC__n_cells and selected-panel QC__gene_sum
+separately.</td>
+<td>Zero selected transcripts do not mean no cells.</td>
+<td>No-cell gene values can be NA without discarding real zero-count
+cells.</td>
+</tr>
+<tr>
+<td>Permutations and seeds</td>
+<td>publication_utils.py; spatial helpers/runner</td>
+<td>Respect zero/None; use stable sample/feature seeds.</td>
+<td>Implicit defaults silently enabled inference or changed random
+results.</td>
+<td>Reproducible map tests; disabled local inference is missing rather
+than a negative result.</td>
+</tr>
+<tr>
+<td>Tail convention</td>
+<td>publication_utils.py; spatial helpers/runner</td>
+<td>Declare two-sided analytic and doubled-minimum-tail permutation
+conventions.</td>
+<td>Default ESDA local alternatives vary by version.</td>
+<td>Validated for installed ESDA 2.8.1; version gate prevents silent
+reinterpretation. This is not a new absolute-deviation null.</td>
+</tr>
+<tr>
+<td>Coordinates and merging</td>
+<td>desi_spatial_helpers.py; run_desi_from_config.py</td>
+<td>Require declared coordinate systems and registered grid
+identity.</td>
+<td>Silent transform fallback or positional table alignment can
+misregister data.</td>
+<td>Fail clearly on inconsistent acquisitions; native and merged
+supports remain distinct.</td>
+</tr>
+<tr>
+<td>Simple pattern measures</td>
+<td>publication_utils.py; runner</td>
+<td>Separate mean signal, above-zero fraction, calibrated extent and
+exact brightest-fraction share.</td>
+<td>High I and quantile coverage do not establish focality or detection
+extent.</td>
+<td>Missing calibration stays missing; ties do not manufacture detected
+area.</td>
+</tr>
+<tr>
+<td>Correlation interpretation</td>
+<td>spatial helpers; Rmd</td>
+<td>Keep pixel Pearson/Spearman coefficients descriptive by default;
+remove pooled significance stars and ROI mixed-model treatment
+claims.</td>
+<td>Neighbouring pixels/ROIs are not independent biological
+replicates.</td>
+<td>Explicit biological analyses replace apparent high-n biological
+claims.</td>
+</tr>
+<tr>
+<td>Mean-intensity treatment analysis</td>
+<td>biological_summary.py</td>
+<td>Require biological metadata, average sections equally, then use
+paired or sex-adjusted biological models with HC3 uncertainty.</td>
+<td>Sections and sexes had been liable to substitute for
+animals/donors.</td>
+<td>Produces intensity log2 effects and compartment contrasts; distinct
+from raw-I treatment effects.</td>
+</tr>
+<tr>
+<td>Pairing and source consistency</td>
+<td>spatial_report.Rmd; study metadata</td>
+<td>Use explicit donor IDs; reject external LISA folders and misleading
+outside-ROI labels.</td>
+<td>Regex pairing and mixed output runs create false relationships.</td>
+<td>Several acquisitions of one donor remain one donor; outside ROIs is
+not automatically parenchyma.</td>
+</tr>
+<tr>
+<td>Multiscale spatial order</td>
+<td>report/spatial_structure.R</td>
+<td>Add annular/cumulative physical-distance I using exact zero-padded
+raster convolution.</td>
+<td>One arbitrary neighbour setting misses the scale of
+organisation.</td>
+<td>Distance profiles and descriptive/censored range bounds; no circular
+wrap or physical diffusion inference.</td>
+</tr>
+<tr>
+<td>Physical support</td>
+<td>report/spatial_structure.R</td>
+<td>Keep native coordinate increments across missing rows/ROIs; allow
+per-sample pitch and area-weighted downsampling.</td>
+<td>Masking can remove grid rows and acquisition supports can
+differ.</td>
+<td>Retains gaps; unequal analysis supports block tests until
+harmonized; no upsampling.</td>
+</tr>
+<tr>
+<td>Bright-region morphology</td>
+<td>report/spatial_structure.R</td>
+<td>Add 4/8-connected region count/density, areas, dominance and
+singleton metrics with explicit threshold rules.</td>
+<td>Concentration alone does not say whether bright pixels touch.</td>
+<td>Continuous pattern descriptions; no automatic diffuse/focal
+classifier.</td>
+</tr>
+<tr>
+<td>Spatial treatment effects</td>
+<td>report/spatial_structure.R</td>
+<td>Compare raw I/local-order differences directly; do not log-transform
+I.</td>
+<td>Significance in one condition alone is not a treatment
+comparison.</td>
+<td>Paired or unpaired/sex-adjusted effects, primary/profile/secondary
+BH families and true biological n.</td>
+</tr>
+<tr>
+<td>Selectable data points</td>
+<td>report/spatial_structure.R</td>
+<td>Support donor/animal, ROI and pixel views plus biological,
+selected-unit or no inference.</td>
+<td>User requested each replicate view.</td>
+<td>Pixel points are local cross-products; selected-unit independence is
+explicitly exploratory, including single-donor point-level options.</td>
+</tr>
+<tr>
+<td>Low replication and QC</td>
+<td>report/spatial_structure.R</td>
+<td>Keep single-donor descriptive differences without biological tests;
+suppress inference for missing IDs, masks, scale or support.</td>
+<td>A single paired donor can show a change but cannot supply a
+biological treatment test.</td>
+<td>No invented identities, p-values or intervals; small-n t assumptions
+remain explicit.</td>
+</tr>
+<tr>
+<td>Integrated report</td>
+<td>spatial_report.Rmd; spatial_reading_guide.R; render_report.R</td>
+<td>Group curves, effects, morphology, maps and tables; explain
+short/intermediate/longer ranges and y-axis.</td>
+<td>Metrics and denominators were hard to interpret.</td>
+<td>Percent panels, missing-threshold panels and synthetic illustration;
+calculations unchanged by display conversion.</td>
+</tr>
+<tr>
+<td>Provenance and output safety</td>
+<td>publication_utils.py; runner; R spatial cache; render_report.R</td>
+<td>Record source/config/mask/package hashes and protect existing
+outputs.</td>
+<td>Old/new runs or masks can otherwise mix.</td>
+<td>Versioned outputs; hashed derived caches; original Zarr inputs
+remain read only.</td>
+</tr>
+<tr>
+<td>Operating workflow</td>
+<td>run_corrmsi.ps1/.bat; tools/run_corrmsi.py;
+configs/studies.yaml</td>
+<td>Add check/preview/pipeline/report/tests entrypoints, study presets
+and frozen per-run YAMLs.</td>
+<td>Multiple staged copies and hard-coded manual commands were difficult
+to operate.</td>
+<td>One launcher; two ready previews; early missing-mask checks; full
+14-mouse study explicitly pending.</td>
+</tr>
+<tr>
+<td>Validation and maintenance</td>
+<td>tests/; docs/; installation bundle</td>
+<td>Port tests to controlled output directories; document environment,
+settings, notebooks and rollback.</td>
+<td>Validation outputs and generated clutter should not mix with
+source.</td>
+<td>Core numerical checks plus launcher/mask checks and real preview
+runs; generated clutter archived without deleting notebooks.</td>
+</tr>
+</tbody>
+</table>
+</html>

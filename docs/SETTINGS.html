@@ -1,0 +1,515 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>corrMSI settings</title><style>body{font:15px/1.5 Arial,sans-serif;color:#203b4b;max-width:1200px;margin:30px auto;padding:0 20px}h1{font-size:28px}h2{font-size:22px;margin-top:28px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px;border:1px solid #dce3e7;text-align:left;vertical-align:top}th{background:#edf3f6}pre{background:#f3f5f6;padding:13px;overflow:auto}code{font-size:12px}a{color:#226b99}@media print{body{font-size:10pt;margin:0}table{font-size:8pt}pre{white-space:pre-wrap}}</style>
+<h1 id="yaml-settings-and-analysis-units">YAML settings and analysis
+units</h1>
+<p>The processing YAML (<code>&lt;dataset&gt;_processing.yaml</code>)
+reads Zarr and produces CSVs. The stats-report YAML
+(<code>&lt;dataset&gt;_stats_report.yaml</code>) reads those CSVs and
+produces HTML plus spatial-structure tables. The study workbook
+(<code>&lt;study&gt;_study.xlsx</code>) holds the tables both use. The
+older names (<code>pipeline</code> / <code>report</code>,
+<code>pipeline_config</code>) still work.</p>
+<h2 id="processing-yaml">Processing YAML</h2>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Meaning / recommended starting point</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>study_workbook</code></td>
+<td>Optional study workbook. Processing reads its <code>pairs</code>
+sheet: <code>map</code> yes/no chooses which local (LISA) maps are
+computed (see <a href="#study-workbook">Study workbook</a>).</td>
+</tr>
+<tr>
+<td><code>io.zarr_path</code></td>
+<td>Exact SpatialData store. Input is read only.</td>
+</tr>
+<tr>
+<td><code>io.out_dir</code></td>
+<td>The dataset’s results folder,
+e.g. <code>&lt;study&gt;/results/spatial_stats/&lt;dataset&gt;</code>.
+Each launcher run creates
+<code>&lt;io.out_dir&gt;/&lt;YYYYMMDD-HHMMSS&gt;/analysis/</code>;
+nothing is overwritten.</td>
+</tr>
+<tr>
+<td><code>detect.*</code></td>
+<td>Match the correct DESI table, grid and ROI names; presets differ
+across the four datasets.</td>
+</tr>
+<tr>
+<td><code>features.metabolite_subset</code></td>
+<td>Null calculates all input metabolites; a list limits calculation.
+This is different from report <code>plot_features</code>, which limits
+display only.</td>
+</tr>
+<tr>
+<td><code>analysis.require_tissue_mask</code></td>
+<td>True demands a mask CSV. A mask restricts which pixels are analysed;
+whether p-values are shown is set separately (<code>p_values</code> in
+the stats-report YAML). The current study configs use false.</td>
+</tr>
+<tr>
+<td><code>analysis.mask_path</code></td>
+<td>Independent mask CSV covering every original input pixel.</td>
+</tr>
+<tr>
+<td><code>analysis.mask_source</code></td>
+<td>Real mask method/version. A <code>REQUIRED</code> placeholder
+deliberately fails.</td>
+</tr>
+<tr>
+<td><code>analysis.allow_existing_outputs</code></td>
+<td>False. The launcher also fixes this to false.</td>
+</tr>
+<tr>
+<td><code>analysis.detection_thresholds</code></td>
+<td>Optional calibrated per-feature thresholds for upstream extent
+summaries. Null/missing is not zero extent.</td>
+</tr>
+<tr>
+<td><code>roi.join_roi</code>, <code>label_col</code>,
+<code>roi_group_regex</code></td>
+<td>Annotate exact polygons and group anatomical types. Preserve
+individual polygon names for ROI replicates.</td>
+</tr>
+<tr>
+<td><code>roi.distance_halo.radius</code></td>
+<td>ROI-edge decay radius in the native coordinate system. Separate from
+the report’s autocorrelation bands.</td>
+</tr>
+<tr>
+<td><code>roi.distance_halo.physical_pixel_size_um</code></td>
+<td>Actual scale used for halo checks. Never assume 100 µm for every
+acquisition. The current Python preset has one scalar; mixed-pitch halo
+comparisons need acquisition-aware QC/splitting.</td>
+</tr>
+<tr>
+<td><code>cell.coordinate_system</code></td>
+<td>Coordinate system that cells and pixels are matched in. One name for
+a single-section zarr (e.g. <code>section_1</code>);
+<code>"{sample}"</code>, quoted, for a zarr holding several sections,
+each in its own coordinate system. Cell types and areas are matched to
+cells by section (<code>region_key</code>) and instance key, so table
+row names may restart in every section.</td>
+</tr>
+<tr>
+<td><code>cell.radius_assignment.feature_assignment</code></td>
+<td><code>centroid</code> in publication presets: counts the typed cells
+assigned to each pixel, including small cells whose radius misses a
+pixel centre. <code>radius</code> is the explicit legacy
+alternative.</td>
+</tr>
+<tr>
+<td><code>cell.radius_assignment.pixel_feature_mode</code></td>
+<td><code>counts</code> in publication presets; do not interpret those
+columns as simple binary cell presence.</td>
+</tr>
+<tr>
+<td><code>cell.radius_assignment.halo.*</code></td>
+<td>Cell proximity feature, independent of cell-count features. 1 inside
+each cell (its true radius, from the cell area, mimicking the cell
+boundary), then <code>halo.radius</code> DESI pixels beyond that
+boundary with the chosen decay; the same width for every cell type.
+<code>cell_radius_scalar</code> does not apply to the halo; it only sets
+the radius-rule pixel links. The former <code>halo.edge</code> setting
+was removed (25 Nov 2026).</td>
+</tr>
+<tr>
+<td><code>genes.enabled</code></td>
+<td>Build gene features from assigned cells. Actual
+<code>QC__n_cells</code> separates no cells from cells with zero
+selected-panel RNA counts.</td>
+</tr>
+<tr>
+<td><code>weights.type</code>, <code>knn_k</code>,
+<code>threshold</code></td>
+<td>Single-scale Python weights for its Moran/LISA outputs. These do not
+set the multiscale R report bands.</td>
+</tr>
+<tr>
+<td><code>moran.permutations.enabled</code>, <code>n</code></td>
+<td>Explicit randomization count; zero disables it. Presets use 999
+initially. Local inference is unavailable with zero permutations.</td>
+</tr>
+<tr>
+<td><code>moran.seed</code>, <code>two_tailed</code></td>
+<td>Stable seed and declared tail convention. Conversion is validated
+for ESDA 2.8.1; other versions require revalidation.</td>
+</tr>
+<tr>
+<td><code>moran.outputs.global.*</code></td>
+<td>Select global summaries. Start with univariate only, then prespecify
+bivariate pairs.</td>
+</tr>
+<tr>
+<td><code>moran.outputs.local.*</code></td>
+<td>Local Moran maps. The study configs compute all pairs with 999
+permutations in the same run (<code>analysis/local_bv</code>); the
+report embeds the top pairs per tab. In bivariate maps, significance
+depends only on the second map’s neighbourhood.</td>
+</tr>
+<tr>
+<td><code>moran.combine.enabled</code></td>
+<td>Off by default. Combining map p-values is not an animal-level
+treatment test.</td>
+</tr>
+<tr>
+<td><code>spearman.*</code>, <code>pearson.*</code></td>
+<td>Descriptive coefficients by default. Pixel independence does not
+justify biological treatment inference.</td>
+</tr>
+</tbody>
+</table>
+<p>Mask format:</p>
+<pre class="csv"><code>sample,obs_name,include
+section_A,original_pixel_name_0,1
+section_A,original_pixel_name_1,0</code></pre>
+<p>These are format examples, not a mask to use. Every input pixel needs
+an explicit 0/1 or true/false decision. Alternatively use unique
+composite <code>pixel_id,include</code>. Older exported
+<code>pixel_id</code> columns often contain only the original
+observation name: combine the exact sample with that name when forming a
+composite ID. The pipeline checks identities and completeness against
+the actual input population.</p>
+<h2 id="stats-report-yaml">Stats-report YAML</h2>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>processing_config</code></td>
+<td>Path to the processing YAML for its schema and settings
+(<code>pipeline_config</code>, the older name, still works). Relative
+report paths resolve from the stats-report YAML’s folder.</td>
+</tr>
+<tr>
+<td><code>study_workbook</code></td>
+<td>Optional study workbook: its <code>samples</code>,
+<code>features</code> and <code>cells</code> sheets replace
+<code>design.sample_metadata</code>, <code>metabolites.metadata</code>
+and <code>cell_levels.metadata</code> (a path given in the YAML wins);
+<code>pairs</code> rows with <code>show: yes</code> join
+<code>lisa.include</code>.</td>
+</tr>
+<tr>
+<td><code>p_values</code></td>
+<td>True (default): p-values, significance stars and intervals are shown
+throughout the report, including the biological contrasts and the
+spatial-structure chapter. False: descriptive only. At
+<code>stats.level: pixel</code> neighbouring pixels are not independent,
+so most tests pass.</td>
+</tr>
+<tr>
+<td><code>out_dir</code></td>
+<td>Leave unset: the launcher reads the newest complete run of
+<code>processing_config</code> (or <code>--input-dir</code>).</td>
+</tr>
+<tr>
+<td><code>output_dir</code>, <code>output</code></td>
+<td>Reports folder
+(<code>&lt;study&gt;/results/spatial_stats/reports</code>) and name
+stem; the launcher writes
+<code>&lt;stem&gt;_&lt;run&gt;.html</code>.</td>
+</tr>
+<tr>
+<td><code>conditions</code></td>
+<td>Exact sample names mapped to conditions. Do not infer treatment from
+arbitrary filename substrings.</td>
+</tr>
+<tr>
+<td><code>design.type</code></td>
+<td><code>paired</code> for matched donors, <code>unpaired</code> for
+independent control and treated animals.</td>
+</tr>
+<tr>
+<td><code>design.sample_metadata</code></td>
+<td>CSV (or the workbook’s <code>samples</code> sheet) with exact
+<code>sample,bio_id,condition,sex</code> columns. Repeated sections of
+one animal share <code>bio_id</code>; different animals do not. Sex is
+not an animal ID.</td>
+</tr>
+<tr>
+<td><code>tissue.mask</code></td>
+<td><code>none</code>: masking must already have happened in the
+pipeline.</td>
+</tr>
+<tr>
+<td><code>genes.no_cells</code></td>
+<td><code>na</code> for corrected exports with actual
+<code>QC__n_cells</code>. Legacy previews may use zero only to read old
+files; they do not reinterpret gene zeros as tissue.</td>
+</tr>
+<tr>
+<td><code>stats.level</code></td>
+<td>Older descriptive chapters: <code>pixel</code>, <code>roi</code>,
+<code>patient</code>. Legacy <code>patient</code> is one section ×
+compartment, not true donor aggregation.</td>
+</tr>
+<tr>
+<td><code>sections.spatial_structure_only</code></td>
+<td>True ends after the explained spatial chapter; false keeps later
+report chapters.</td>
+</tr>
+<tr>
+<td><code>metabolites.metadata</code>, <code>display_names</code></td>
+<td>Feature grouping/labels. Keep unresolved isobaric channel identities
+(e.g. PGE2/PGD2) explicit.</td>
+</tr>
+<tr>
+<td><code>hotspot.*</code></td>
+<td>Legacy width-filtered hotspot views later in the report. These have
+their own definition, distinct from the connected bright-pixel metrics
+below.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="multiscale-structure-spatial_structure">Multiscale structure:
+<code>spatial_structure</code></h2>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default / interpretation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>enabled</code></td>
+<td>True.</td>
+</tr>
+<tr>
+<td><code>distance_mode</code></td>
+<td><code>annulus</code>: lower &lt; separation ≤ upper; closer pairs
+are excluded. <code>cumulative</code>: include every neighbour up to
+each upper radius.</td>
+</tr>
+<tr>
+<td><code>breaks_um</code></td>
+<td><code>[0,150,300,600,1200]</code>. First is shortest tested range;
+middle bands intermediate; last longest tested. These are relative
+labels, not universal biological thresholds.</td>
+</tr>
+<tr>
+<td><code>primary_upper_um</code></td>
+<td>300; must match an upper break and should be prespecified.</td>
+</tr>
+<tr>
+<td><code>coordinate_step</code></td>
+<td>1 for corrMSI raw centroid coordinates; preserves wholly missing
+native rows/columns. An x/y pair is accepted; null estimates from the
+observed grid and needs additional QC.</td>
+</tr>
+<tr>
+<td><code>pixel_size_um</code></td>
+<td>Verified physical native pitch. Null uses only a declared pipeline
+pitch, with verification still required.</td>
+</tr>
+<tr>
+<td><code>pixel_size_by_sample</code></td>
+<td>Named sample → pitch mapping overrides the scalar.</td>
+</tr>
+<tr>
+<td><code>common_grid_um</code></td>
+<td>Optional area-weighted downsampling, never upsampling. Unequal
+analysis pixel supports block treatment tests.</td>
+</tr>
+<tr>
+<td><code>min_tissue_fraction</code></td>
+<td>0.5 of a coarse footprint required; finite-feature coverage is
+checked too.</td>
+</tr>
+<tr>
+<td><code>roi_majority_fraction</code></td>
+<td>0.5; coarse ROI assignment needs strictly more than this fraction of
+its tissue footprint. Mixed boundaries remain unassigned.</td>
+</tr>
+<tr>
+<td><code>input_mask_verified</code>,
+<code>physical_scale_verified</code></td>
+<td>QC records shown in the report’s QC table. In launcher reports
+<code>p_values</code> decides whether intervals and p-values are shown;
+only direct calls without <code>p_values</code> still require both
+flags. The launcher checks a masked source manifest when mask
+verification is asserted.</td>
+</tr>
+<tr>
+<td><code>replicate_level</code></td>
+<td><code>donor</code> means donor/animal whole-section metrics averaged
+equally within biological replicate. <code>roi</code> means
+polygon-specific I. <code>pixel</code> means local contributions whose
+section mean equals global I.</td>
+</tr>
+<tr>
+<td><code>inference</code></td>
+<td>How p-values are computed (<code>p_values</code> decides whether):
+<code>biological</code> averages selected units within section then
+sections within animal/donor; paired t or unpaired treatment + optional
+sex with HC3 uncertainty. <code>selected_units</code> assumes
+independent selected points and is exploratory.</td>
+</tr>
+<tr>
+<td><code>adjust_sex</code></td>
+<td>True for an adequately replicated, verified unpaired mouse design;
+irrelevant to paired donor blocking. Unknown sex cannot support sex
+adjustment.</td>
+</tr>
+<tr>
+<td><code>detection_thresholds</code></td>
+<td>Calibrated per-feature detection thresholds. Missing extent is shown
+as unavailable.</td>
+</tr>
+<tr>
+<td><code>patch_quantile</code></td>
+<td>0.9. Exact top-fraction signal share is distinct from the strict
+quantile bright mask; ties affect mask coverage.</td>
+</tr>
+<tr>
+<td><code>patch_thresholds</code></td>
+<td>Absolute per-feature bright threshold, if supplied, overrides the
+quantile mask. It is separate from detection thresholds.</td>
+</tr>
+<tr>
+<td><code>patch_connectivity</code></td>
+<td>8 (corners connect) or 4 (shared edges only).</td>
+</tr>
+<tr>
+<td><code>min_patch_area_um2</code></td>
+<td>0; retains one-pixel components. Raise only with a declared
+rationale.</td>
+</tr>
+<tr>
+<td><code>min_pixels</code></td>
+<td>20 finite pixels for a map/ROI summary used in inference.</td>
+</tr>
+<tr>
+<td><code>plot_features</code>, <code>map_features</code></td>
+<td>Choose displayed features; all detected metabolites are still
+calculated.</td>
+</tr>
+<tr>
+<td><code>map_max_samples</code></td>
+<td>6 example sections.</td>
+</tr>
+<tr>
+<td><code>pixel_display_max</code>, <code>pixel_export_max</code></td>
+<td>1500 / 5000 per section × feature × band. Only display/CSV rows are
+thinned; all finite points enter calculations/tests. Null retains
+all.</td>
+</tr>
+<tr>
+<td><code>max_grid_cells</code>, <code>max_fft_cells</code></td>
+<td>Bounding raster/FFT guards, default 2,000,000 / 16,777,216. Pixel
+mode can need substantial memory; batch metabolite subsets if
+necessary.</td>
+</tr>
+<tr>
+<td><code>output_dir</code></td>
+<td>Settings/input/code-hashed spatial cache. The launcher uses
+<code>&lt;run&gt;/spatial_structure_cache</code>.</td>
+</tr>
+</tbody>
+</table>
+<p>No log transform is applied to Moran’s I or ΔI. Uniform maps are
+undefined, not zero. Bright/dim neighbour similarity is not a physical
+diffusion measurement. Patch areas count analysis-pixel footprints;
+coarse partial pixels are not microscopic fraction-weighted tissue
+areas.</p>
+<h2 id="study-workbook">Study workbook</h2>
+<p>One <code>.xlsx</code> per study in
+<code>&lt;study&gt;/scripts/spatial_stats/</code>
+(e.g. <code>my_study.xlsx</code>), named in both YAMLs with
+<code>study_workbook:</code>. Sheet names are not case sensitive; every
+sheet is optional; keep the column names in row 1.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>Sheet</th>
+<th>Columns</th>
+<th>Used for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>samples</code></td>
+<td><code>sample</code>, <code>bio_id</code>, <code>condition</code>,
+<code>sex</code> (+ <code>status</code>)</td>
+<td>design and biological IDs (was
+<code>sample_metadata.csv</code>)</td>
+</tr>
+<tr>
+<td><code>features</code></td>
+<td><code>Feature</code>, <code>Display_name</code>, <code>Group</code>,
+…</td>
+<td>metabolite names, groups and order (was
+<code>feature_metadata.csv</code>)</td>
+</tr>
+<tr>
+<td><code>cells</code></td>
+<td><code>Cell_type</code>, <code>Lineage</code> (+
+<code>Notes</code>)</td>
+<td>cell-type groups (was <code>cell_metadata.csv</code>)</td>
+</tr>
+<tr>
+<td><code>pairs</code></td>
+<td><code>dataset</code>, <code>feature</code>, <code>partner</code>,
+<code>partner_type</code>, <code>map</code>, <code>show</code></td>
+<td><code>dataset</code> is the results-folder name
+(e.g. <code>run_a</code>; blank = all). <code>map</code> yes/no: compute
+the LISA map; when every row of one partner type says yes, all pairs of
+that type are mapped. <code>show</code> yes: always show the map in the
+report.</td>
+</tr>
+</tbody>
+</table>
+<p>Other sheets (README, notes) are ignored. Each run keeps what it
+used: processing writes the pair lists into
+<code>pipeline_config_used.yaml</code>; a stats report copies the sheets
+as CSVs into its report folder (<code>study_workbook/</code>). Settings
+that are not tables stay in the YAMLs.</p>
+<h2 id="direct-commands-for-developers">Direct commands for
+developers</h2>
+<p>The classic entrypoints remain available:</p>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a>corrmsi<span class="op">.</span><span class="fu">bat</span> processing path\dataset_processing<span class="op">.</span><span class="fu">yaml</span>     <span class="co"># recommended: checked, versioned run</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>python <span class="op">-</span>m corrmsi<span class="op">.</span><span class="fu">run_desi_from_config</span> path\dataset_processing<span class="op">.</span><span class="fu">yaml</span>   <span class="co"># direct, from the repo root</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>Rscript report\render_report<span class="op">.</span><span class="fu">R</span> path\dataset_stats_report<span class="op">.</span><span class="fu">yaml</span>         <span class="co"># no study workbook: CSV paths only</span></span></code></pre></div>
+<p>Direct Python pipeline paths historically depend on the working
+directory. The launcher resolves input paths against the source YAML,
+freezes absolute resolved paths, and selects a new output directory. The
+R renderer resolves report paths relative to its YAML.</p>
+<p><code>corrmsi/biological_summary.py</code> is a mean-intensity CLI;
+report mode runs it automatically into
+<code>&lt;run&gt;/analysis/biological/</code> when the report has two
+conditions. It aggregates equal section means within biological
+replicate before log2 intensity contrasts; it is not the raw-I treatment
+comparison. The launcher passes <code>--show-p-values</code> when the
+stats-report YAML has <code>p_values: true</code> (the default) and
+<code>--exploratory-unmasked</code> (estimates only) when it is false;
+called directly without either, it requires a masked upstream
+manifest.</p>
+</html>

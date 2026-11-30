@@ -1,0 +1,2966 @@
+---
+title: "`r local({y <- yaml::read_yaml(params$config); if (is.null(y$title)) 'corrMSI spatial report' else y$title})`"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+params:
+  config: ""
+output:
+  html_document:
+    code_folding: hide
+    number_sections: false
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+---
+
+<!--
+corrMSI HTML report. Everything study-specific comes from the report YAML passed
+as params$config - see report/report_config_template.yaml. Render with
+    Rscript report/render_report.R path/to/report_config.yaml
+-->
+
+```{r setup, include=FALSE}
+if (.Platform$OS.type == "windows" && !isTRUE(l10n_info()[["UTF-8"]]))
+  suppressWarnings(Sys.setlocale("LC_CTYPE", "English_United States.utf8"))
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 12, fig.height = 8,
+                      dpi = 110, fig.retina = 2)
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(purrr); library(stringr); library(tibble)
+  library(ggplot2); library(scales); library(ggrepel); library(patchwork)
+  library(DT); library(ComplexHeatmap); library(circlize); library(grid)
+})
+```
+
+```{css table-style, echo=FALSE}
+/* long paths and names wrap instead of widening the page */
+.main-container table:not(.dataTable) td { overflow-wrap: anywhere; }
+/* interactive tables: one table element that scrolls sideways inside its own box */
+.dataTables_wrapper { overflow-x: auto; width: 100%; }
+table.dataTable td, table.dataTable th { white-space: nowrap; }
+```
+
+```{=html}
+<script>
+// tables in a tab that is hidden at load size their columns when the tab opens
+$(document).on('shown.bs.tab', function () {
+  if ($.fn.dataTable) $.fn.dataTable.tables({ visible: true, api: true }).columns.adjust();
+});
+</script>
+```
+
+```{r config, include=FALSE}
+`%||%` <- function(a, b) if (is.null(a)) b else a
+
+# ---- report YAML + the corrMSI pipeline YAML it points to --------------------
+if (!nzchar(params$config)) stop("params$config must point to a report YAML")
+CFG_PATH <- normalizePath(params$config, winslash = "/", mustWork = TRUE)
+CFG_DIR  <- dirname(CFG_PATH)
+cfg <- yaml::read_yaml(CFG_PATH)
+abs_path <- function(p) {
+  if (is.null(p) || !nzchar(p)) return(p)
+  if (grepl("^([A-Za-z]:[/\\\\]|/)", p)) p else normalizePath(file.path(CFG_DIR, p), winslash = "/", mustWork = FALSE)
+}
+get_opt <- function(x, path, default = NULL) {
+  for (k in strsplit(path, ".", fixed = TRUE)[[1]]) {
+    if (!is.list(x) || is.null(x[[k]])) return(default)
+    x <- x[[k]]
+  }
+  x
+}
+PIPE_PATH <- abs_path(cfg$processing_config %||% cfg$pipeline_config)
+pipe <- if (!is.null(PIPE_PATH) && file.exists(PIPE_PATH)) yaml::read_yaml(PIPE_PATH) else list()
+
+OUT_DIR <- abs_path(cfg$out_dir %||% get_opt(pipe, "io.out_dir"))
+if (is.null(OUT_DIR) || !dir.exists(OUT_DIR)) stop("Results folder not found: ", OUT_DIR)
+# describe the settings this run used (frozen next to it by the launcher), not the YAML as edited since
+FROZEN_PIPE <- file.path(dirname(OUT_DIR), "pipeline_config_used.yaml")
+if (file.exists(FROZEN_PIPE)) pipe <- yaml::read_yaml(FROZEN_PIPE)
+LISA_DIRS <- unique(c(file.path(OUT_DIR, "local_bv"),
+                      vapply(unlist(cfg$lisa_dirs %||% list()), abs_path, character(1))))
+if (length(LISA_DIRS) > 1L) {
+  stop("External LISA folders are disabled to prevent mixing analysis masks or runs. Generate the selected maps inside this same masked pipeline output and set lisa_dirs: [].")
+}
+
+ROI_PREFIX  <- get_opt(pipe, "roi.roi_binary_prefix", "ROI__")
+CELL_PREFIX <- get_opt(pipe, "cell.radius_assignment.prefix", "CELL__")
+GENE_PREFIX <- get_opt(pipe, "genes.prefix", "GENE__")
+ROI_REGEX   <- get_opt(cfg, "roi.group_regex", get_opt(pipe, "roi.roi_group_regex", "(?i)^(.*)$"))
+ROI_SFX     <- get_opt(cfg, "roi.decay_suffix", get_opt(pipe, "roi.distance_halo.suffix", "_decay"))
+CELL_SFX    <- get_opt(cfg, "cell.halo_suffix", get_opt(pipe, "cell.radius_assignment.halo.suffix", "_halo"))
+ROI_EXCLUDE <- get_opt(cfg, "roi.exclude_regex", get_opt(pipe, "roi.roi_exclude_regex", NULL))
+OUTSIDE_COMPARTMENT <- get_opt(cfg, "roi.outside_label", "outside ROIs")
+ROI_MODE    <- get_opt(cfg, "roi.columns", "both")    # both | binary | decay
+CELL_MODE   <- get_opt(cfg, "cell.columns", "both")   # both | binary | halo
+HS_Q   <- as.numeric(get_opt(cfg, "hotspot.quantile",
+                     get_opt(pipe, "hotspot_neighbourhood.hotspot_threshold_quantile", 0.9)))
+HS_R   <- as.numeric(get_opt(cfg, "hotspot.radius", 1))
+PX_UM  <- as.numeric(get_opt(pipe, "roi.distance_halo.physical_pixel_size_um", 100))
+KNN_K  <- get_opt(pipe, "weights.knn_k", NA)
+PCA_MAX <- as.numeric(get_opt(cfg, "pca.max_pixels", 5000))
+LISA_TOP   <- get_opt(cfg, "lisa.top_n", 30)            # maps per tab; NULL = all mapped pairs
+LISA_RANK  <- get_opt(cfg, "lisa.rank", "positive")     # positive | negative | absolute
+LISA_PAIRS <- get_opt(cfg, "lisa.pairs", NULL)          # explicit pairs instead of top_n
+LISA_INCLUDE_CFG <- get_opt(cfg, "lisa.include", NULL)    # pairs always shown next to the top_n
+XY_SCATTER <- isTRUE(get_opt(cfg, "xy_scatter", FALSE))
+
+read_out <- function(f, dir = OUT_DIR) {
+  p <- file.path(dir, f)
+  if (!file.exists(p)) return(NULL)
+  d <- data.table::fread(p, data.table = FALSE, check.names = FALSE, encoding = "UTF-8")
+  if (nrow(d) == 0) NULL else d
+}
+sig_stars <- function(q) {
+  # p_values: false in the report YAML -> descriptive: no significance stars anywhere
+  if (!isTRUE(get0("SHOW_STARS", ifnotfound = TRUE))) return(rep("", length(q)))
+  q <- suppressWarnings(as.numeric(q))
+  case_when(is.na(q) ~ "", q < 0.001 ~ "***", q < 0.01 ~ "**", q < 0.05 ~ "*", TRUE ~ "")
+}
+
+# ---- colours (dataviz reference palette: categorical slots in fixed order) ----
+SLOT <- c("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948")
+INK <- "#0b0b0b"; INK2 <- "#52514e"; MUTED <- "#898781"; GRIDC <- "#e1e0d9"; NEUTRAL <- "#c3c2b7"
+DIV_LO <- "#1c5cab"; DIV_MID <- "#f0efec"; DIV_HI <- "#b8302f"
+cat_cols <- function(lv) {
+  lv <- unique(lv)
+  setNames(c(SLOT, rep(NEUTRAL, max(0, length(lv) - length(SLOT))))[seq_along(lv)], lv)
+}
+
+# ---- samples and conditions -------------------------------------------------
+mu_ps <- read_out("moran_univariate_per_sample.csv")
+pix   <- read_out("pixels_with_annotation_combined.csv")
+if (!is.null(pix) && "pixel_id" %in% names(pix)) {
+  # the combined table stores the bare obs name; cell tables use "<sample>__<obs name>"
+  pid <- as.character(pix$pixel_id)
+  pix$pixel_key <- ifelse(grepl("__", pid, fixed = TRUE), pid, paste0(pix$sample, "__", pid))
+}
+SAMPLES <- sort(unique(c(mu_ps$sample, pix$sample)))
+cond_cfg <- unlist(cfg$conditions %||% list())
+COND <- setNames(ifelse(SAMPLES %in% names(cond_cfg), cond_cfg[SAMPLES], SAMPLES), SAMPLES)
+COND_LEVELS <- unique(c(unname(cond_cfg[names(cond_cfg) %in% SAMPLES]), unname(COND)))
+SAMPLES <- SAMPLES[order(match(COND[SAMPLES], COND_LEVELS), SAMPLES)]   # condition by condition
+MULTI <- length(SAMPLES) > 1
+# conditions: control blue, treatment red (ROI types use other hues); condition_colours in the
+# report YAML overrides, e.g. to keep a one-condition report in its study's treatment colour
+COND_PAL  <- c("#1c5cab", "#b8302f", "#e08214", "#5e3c99", "#1b7837")
+COND_COLS <- setNames(rep_len(COND_PAL, length(COND_LEVELS)), COND_LEVELS)
+cc_cfg <- unlist(get_opt(cfg, "condition_colours", list()))
+cc_cfg <- cc_cfg[names(cc_cfg) %in% COND_LEVELS]
+COND_COLS[names(cc_cfg)] <- cc_cfg
+
+set_label <- function(ss) {
+  vapply(ss, function(s) {
+    m <- str_split(s, fixed("+"))[[1]]
+    if (length(m) == 1) return(m)
+    if (setequal(m, SAMPLES)) return("All sections (pooled)")
+    cs <- unique(COND[m])
+    if (length(cs) == 1 && !is.na(cs) && setequal(m, names(COND)[COND == cs]))
+      return(paste0(cs, " (pooled)"))
+    s
+  }, character(1), USE.NAMES = FALSE)
+}
+
+# ---- metabolite metadata (csv or xlsx): display names, groups, order -----------
+read_meta <- function(p) {
+  if (is.null(p) || !file.exists(p)) return(NULL)
+  d <- if (grepl("\\.xlsx?$", p, ignore.case = TRUE)) {
+    sh <- get_opt(cfg, "metabolites.sheet", "features")
+    tryCatch(openxlsx::read.xlsx(p, sheet = sh), error = function(e) openxlsx::read.xlsx(p, sheet = 1))
+  } else data.table::fread(p, data.table = FALSE, encoding = "UTF-8", colClasses = "character")
+  names(d) <- trimws(names(d))
+  if (!"Feature" %in% names(d)) { warning("metadata has no 'Feature' column: ", p); return(NULL) }
+  d[] <- lapply(d, function(v) if (is.character(v)) trimws(gsub(intToUtf8(160), " ", v)) else v)
+  d
+}
+META_PATH <- abs_path(get_opt(cfg, "metabolites.metadata", NULL))
+fmeta    <- read_meta(META_PATH)
+GROUP_BY <- get_opt(cfg, "metabolites.group_by", "Group")
+WITHIN   <- get_opt(cfg, "metabolites.within_group", "alphabetical")   # alphabetical | cluster
+grp_map <- character(0)
+ft <- read_out("desi_features.csv")
+if (!is.null(ft)) grp_map <- setNames(as.character(ft$group), ft$feature)
+if (!is.null(fmeta) && GROUP_BY %in% names(fmeta)) {
+  g <- setNames(as.character(fmeta[[GROUP_BY]]), fmeta$Feature)
+  g <- g[!is.na(g) & nzchar(g)]
+  grp_map[names(g)] <- g
+}
+for (g in names(cfg$metabolites$groups %||% list()))
+  grp_map[unlist(cfg$metabolites$groups[[g]])] <- g
+grp_map <- grp_map[!is.na(grp_map) & nzchar(grp_map)]
+met_group <- function(x) { g <- unname(grp_map[as.character(x)]); as.character(ifelse(is.na(g), "other", g)) }
+disp <- character(0)
+if (!is.null(fmeta) && "Display_name" %in% names(fmeta)) {
+  ok <- !is.na(fmeta$Display_name) & nzchar(fmeta$Display_name)
+  disp <- setNames(fmeta$Display_name[ok], fmeta$Feature[ok])
+}
+dcfg <- unlist(cfg$metabolites$display_names %||% list())
+disp[names(dcfg)] <- dcfg
+
+feat_label <- function(x) {
+  x <- as.character(x); out <- x
+  hit <- x %in% names(disp); out[hit] <- disp[x[hit]]
+  pre <- startsWith(out, ROI_PREFIX) | startsWith(out, CELL_PREFIX) | startsWith(out, GENE_PREFIX)
+  if (any(pre)) {
+    y <- out[pre]
+    y <- sub(paste0("^(", ROI_PREFIX, "|", CELL_PREFIX, "|", GENE_PREFIX, ")"), "", y)
+    y <- ifelse(endsWith(y, ROI_SFX), paste0(substr(y, 1, nchar(y) - nchar(ROI_SFX)), " (decay)"), y)
+    y <- ifelse(endsWith(y, CELL_SFX), paste0(substr(y, 1, nchar(y) - nchar(CELL_SFX)), " (halo)"), y)
+    out[pre] <- gsub("_", " ", y)
+  }
+  out
+}
+
+META_COLS <- c("Pixel_num", "x", "y", "annotation", "annotation_decay", "sample",
+               "pixel_id", "pixel_key", "obs_name", "ROI_annotation", "QC__n_cells", "QC__gene_sum")
+is_feature_col <- function(n) startsWith(n, ROI_PREFIX) | startsWith(n, CELL_PREFIX) | startsWith(n, GENE_PREFIX)
+MET_COLS <- if (is.null(pix)) character(0) else
+  names(pix)[!names(pix) %in% META_COLS & !is_feature_col(names(pix)) & vapply(pix, is.numeric, logical(1))]
+GROUP_LEVELS <- local({
+  present <- unique(met_group(MET_COLS))
+  ord <- unlist(get_opt(cfg, "metabolites.group_order", list()))
+  lv <- c(intersect(ord, present), sort(setdiff(present, c(ord, "other"))))
+  if ("other" %in% present) lv <- c(lv, "other")
+  if (length(lv)) lv else "other"
+})
+GROUP_COLS <- cat_cols(GROUP_LEVELS)
+if ("other" %in% names(GROUP_COLS)) GROUP_COLS[["other"]] <- NEUTRAL
+GROUPED <- length(GROUP_LEVELS) > 1
+group_factor <- function(x) factor(met_group(x), levels = GROUP_LEVELS)
+MET_SORTED <- MET_COLS[order(match(met_group(MET_COLS), GROUP_LEVELS), tolower(feat_label(MET_COLS)))]
+met_tab_label <- function(m) if (GROUPED) paste0(feat_label(m), "   (", met_group(m), ")") else feat_label(m)
+ord_labels <- function(labs) { a <- feat_label(MET_SORTED); c(intersect(a, labs), setdiff(labs, a)) }
+GENE_COLS <- if (is.null(pix)) character(0) else names(pix)[startsWith(names(pix), GENE_PREFIX)]
+
+roi_group_of <- function(ann) {
+  ann <- as.character(ann)
+  g <- str_match(ann, ROI_REGEX)[, 2]
+  tolower(ifelse(is.na(g), ann, g))
+}
+in_roi_of <- function(ann) {
+  a <- as.character(ann); ok <- !is.na(a) & a != ""
+  if (!is.null(ROI_EXCLUDE)) ok <- ok & !grepl(ROI_EXCLUDE, a, ignore.case = TRUE)
+  ok
+}
+ROI_TYPES <- if (is.null(pix)) character(0) else sort(unique(roi_group_of(pix$annotation[in_roi_of(pix$annotation)])))
+# ROI types avoid the condition blue/red and the pathway-group colours (SLOT), so anatomy,
+# condition and pathway never share a colour in one figure (e.g. the ROI heatmap). The first two
+# (ochre, aubergine) stay apart from the condition colours, the outside grey and each other for
+# red-green and blue-yellow colour blindness too; further types also rely on their labels.
+ROI_PAL  <- c("#b27b16", "#6a2c70", "#2f6b5a", "#333333", "#9c6b98", "#7fa39a")
+ROI_COLS <- c(setNames(c(ROI_PAL, rep(NEUTRAL, max(0, length(ROI_TYPES) - length(ROI_PAL))))[seq_along(ROI_TYPES)], ROI_TYPES),
+              outside = NEUTRAL)
+
+# ---- plotting helpers -------------------------------------------------------
+theme_report <- function(base = 11) {
+  theme_minimal(base_size = base) +
+    theme(panel.grid.major = element_line(colour = GRIDC, linewidth = 0.3),
+          panel.grid.minor = element_blank(),
+          axis.text = element_text(colour = INK2), axis.title = element_text(colour = INK2),
+          plot.title = element_text(colour = INK, face = "bold", size = base + 1),
+          plot.subtitle = element_text(colour = INK2), legend.text = element_text(colour = INK2),
+          strip.text = element_text(colour = INK, face = "bold"))
+}
+theme_hm <- function(base = 11) {
+  theme_report(base) +
+    theme(panel.grid = element_blank(), axis.title = element_blank(),
+          axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 8),
+          axis.text.y = element_text(size = 8))
+}
+# Metabolite groups are drawn as facet strips on the left; recolour each strip with
+# its group colour so the pathway reads as a coloured block next to the names.
+strip_label <- function(x) {          # first text label anywhere inside a strip grob
+  if (inherits(x, "text")) return(paste(x$label, collapse = " "))
+  for (k in c(as.list(x$grobs), as.list(x$children))) { l <- strip_label(k); if (!is.null(l)) return(l) }
+  NULL
+}
+paint_strip <- function(x, fill, ink) { # background rects -> group colour, text -> ink
+  if (inherits(x, "rect")) {
+    if (is.null(x$gp)) x$gp <- gpar(fill = fill, col = NA) else { x$gp$fill <- fill; x$gp$col <- NA }
+  }
+  if (inherits(x, "text")) {
+    if (is.null(x$gp)) x$gp <- gpar(col = ink) else x$gp$col <- ink
+  }
+  for (k in seq_along(x$grobs)) x$grobs[[k]] <- paint_strip(x$grobs[[k]], fill, ink)
+  for (k in seq_along(x$children)) x$children[[k]] <- paint_strip(x$children[[k]], fill, ink)
+  x
+}
+recolour_strips <- function(g) {
+  for (i in seq_along(g$grobs)) {
+    nm <- if (!is.null(g$layout)) g$layout$name[i] else ""
+    if (startsWith(nm, "strip-l")) {
+      lab <- strip_label(g$grobs[[i]])
+      lab <- if (is.null(lab)) NULL else gsub("\n", " ", lab)
+      if (is.null(lab) || !lab %in% names(GROUP_COLS)) next
+      col <- GROUP_COLS[[lab]]
+      g$grobs[[i]] <- paint_strip(g$grobs[[i]], col, if (col %in% c("#eda100", NEUTRAL)) INK else "white")
+    } else if (inherits(g$grobs[[i]], "gtable")) {
+      g$grobs[[i]] <- recolour_strips(g$grobs[[i]])
+    }
+  }
+  g
+}
+print_grouped <- function(p) {
+  if (!GROUPED) { print(p); return(invisible()) }
+  g <- if (inherits(p, "patchwork")) patchwork::patchworkGrob(p) else ggplotGrob(p)
+  grid::grid.newpage(); grid::grid.draw(recolour_strips(g))
+}
+facet_groups <- function(p, cols = NULL) {
+  if (!GROUPED && is.null(cols)) return(p)
+  f <- as.formula(paste(if (GROUPED) "grp" else ".", "~", if (is.null(cols)) "." else cols))
+  p + facet_grid(f, scales = "free_y", space = "free_y", switch = "y",
+                 labeller = labeller(grp = label_wrap_gen(14))) +
+    theme(strip.placement = "outside",
+          strip.text.y.left = element_text(angle = 0, hjust = 0.5, face = "bold", size = 9),
+          strip.background.y = element_rect(fill = NEUTRAL, colour = NA),
+          panel.spacing.y = unit(4, "pt"))
+}
+lims_sym <- function(v) {
+  m <- suppressWarnings(max(abs(v), na.rm = TRUE))
+  if (!is.finite(m) || m == 0) m <- 1
+  c(-m, m)
+}
+fill_div <- function(lims, name, ...) {
+  scale_fill_gradient2(low = DIV_LO, mid = DIV_MID, high = DIV_HI, midpoint = 0,
+                       limits = lims, oob = squish, name = name, ...)
+}
+# Interactive tables: fractions to 4 significant figures (counts stay exact), readable
+# headers, run-constant columns dropped, and one table element rather than a separately
+# scrolling header (which misaligns inside tabs); wide tables scroll inside their box.
+DT_DROP  <- c("method", "k_samples", "p_source", "z_source", "weights_type", "weights_param",
+              "permutations", "alpha", "fdr_on_local_p", "seed", "two_tailed", "inference_available")
+DT_NAMES <- c(x_var = "feature", y_var = "partner", sample_set = "sections", bio_id = "donor / animal",
+              lower_um = "from (µm)", upper_um = "to (µm)")
+dt_table <- function(d, page = 15, buttons = FALSE) {
+  if (is.null(d) || !nrow(d)) return(invisible(NULL))
+  d <- as.data.frame(d, stringsAsFactors = FALSE, check.names = FALSE)
+  d <- d[, !names(d) %in% DT_DROP & colSums(!is.na(d)) > 0, drop = FALSE]
+  num <- vapply(d, is.double, logical(1))
+  d[num] <- lapply(d[num], function(x) if (all(!is.finite(x) | x == round(x))) x else signif(x, 4))
+  hdr <- ifelse(names(d) %in% names(DT_NAMES), DT_NAMES[names(d)], gsub("_", " ", names(d)))
+  DT::datatable(d, rownames = FALSE, colnames = unname(hdr), filter = "top", class = "compact stripe hover",
+                extensions = if (buttons) "Buttons" else list(),
+                options = c(list(pageLength = page, autoWidth = FALSE, scrollX = FALSE),
+                            if (buttons) list(dom = "Bfrtip", buttons = c("copy", "csv"))))
+}
+hc_order <- function(m) {
+  if (nrow(m) < 3) return(rownames(m))
+  m[!is.finite(m)] <- 0
+  rownames(m)[hclust(dist(m))$order]
+}
+plot_triangle <- function(d, title, lims, name) {
+  d <- d %>% mutate(a = feat_label(x_var), b = feat_label(y_var)) %>% filter(a != b, !is.na(val))
+  sym <- bind_rows(select(d, a, b, val, q), transmute(d, a = b, b = a, val, q)) %>%
+    group_by(a, b) %>%
+    summarise(val = mean(val), q = suppressWarnings(min(q, na.rm = TRUE)), .groups = "drop") %>%
+    mutate(q = ifelse(is.finite(q), q, NA))
+  m <- sym %>% pivot_wider(id_cols = a, names_from = b, values_from = val) %>%
+    column_to_rownames("a") %>% as.matrix()
+  keep <- intersect(rownames(m), colnames(m)); m <- m[keep, keep, drop = FALSE]; diag(m) <- 1
+  ord <- if (WITHIN == "cluster") hc_order(m) else ord_labels(rownames(m))
+  sym <- sym %>% mutate(a = factor(a, levels = ord), b = factor(b, levels = ord)) %>%
+    filter(as.integer(b) > as.integer(a))
+  ggplot(sym, aes(a, b, fill = val)) +
+    geom_tile(colour = "white", linewidth = 0.4) +
+    geom_text(aes(label = sig_stars(q)), size = 2, vjust = 0.8, colour = INK2) +
+    fill_div(lims, name) + coord_fixed() + theme_hm() + labs(title = title)
+}
+plot_feature_hm <- function(d, title, lims, name) {
+  d <- d %>% mutate(met = feat_label(x_var), feat = feat_label(y_var),
+                    grp = group_factor(x_var), stars = sig_stars(q)) %>% filter(!is.na(val))
+  m <- d %>% select(met, feat, val) %>%
+    pivot_wider(names_from = feat, values_from = val, values_fn = mean) %>%
+    column_to_rownames("met") %>% as.matrix()
+  met_lv <- if (WITHIN == "cluster") hc_order(m) else ord_labels(rownames(m))
+  d <- d %>% mutate(met = factor(met, levels = rev(met_lv)),
+                    feat = factor(feat, levels = hc_order(t(m))))
+  p <- ggplot(d, aes(feat, met, fill = val)) +
+    geom_tile(colour = "white", linewidth = 0.4) +
+    geom_text(aes(label = stars), size = 2, vjust = 0.8, colour = INK2) +
+    fill_div(lims, name) + theme_hm() + labs(title = title)
+  if (!GROUPED) return(p + coord_fixed())
+  # facets cannot use coord_fixed, so keep tiles near-square by padding the right side;
+  # with few columns the figure itself is drawn narrower instead (emit_measure)
+  pad <- if (n_distinct(d$feat) <= 6) 0 else max(0, 12 - 4.8 - n_distinct(d$feat) * 0.3)
+  facet_groups(p) + theme(plot.margin = margin(5, pad * 72, 5, 5))
+}
+
+# ---- results grouped into tabs: list(label -> data.frame(x_var, y_var, val, q)) ----
+corr_tabs <- function(df) {
+  if (is.null(df)) return(list())
+  df <- distinct(df, sample_set, x_var, y_var, .keep_all = TRUE)
+  lab <- setNames(set_label(unique(df$sample_set)), unique(df$sample_set))
+  df$label <- unname(lab[df$sample_set]); df$val <- df$stat
+  df$q <- if ("q_p" %in% names(df)) coalesce(df$q_p, df$p) else df$p
+  labs <- unique(df$label); pooled <- labs[str_detect(labs, "pooled")]
+  labs <- c(sort(pooled), sort(setdiff(labs, pooled)))
+  setNames(lapply(labs, function(l) df[df$label == l, ]), labs)
+}
+moran_tabs <- function(ps, comb) {
+  out <- list()
+  if (is.null(ps)) return(out)
+  qc <- intersect(c("q_p_sim", "q_p_norm", "p_sim", "p_norm"), names(ps))
+  qc <- qc[vapply(qc, function(c) any(!is.na(ps[[c]])), logical(1))][1]
+  ps$val <- ps$I; ps$q <- if (!is.na(qc)) ps[[qc]] else NA_real_
+  if (MULTI) {
+    if (!is.null(comb))
+      out[["All sections (combined)"]] <- comb %>% mutate(val = I_size_weighted, q = q_p_stouffer)
+    for (cn in COND_LEVELS) {
+      ss <- names(COND)[COND == cn]
+      if (length(ss) > 1)
+        out[[sprintf("%s (mean of %d)", cn, length(ss))]] <- ps %>% filter(sample %in% ss) %>%
+          group_by(x_var, y_var) %>%
+          summarise(val = mean(val, na.rm = TRUE), q = NA_real_, .groups = "drop")
+    }
+  }
+  for (s in SAMPLES) { d <- ps[ps$sample == s, ]; if (nrow(d)) out[[s]] <- d }
+  out
+}
+
+# Partner types. ROI and cell columns come in two variants each; the report YAML
+# (roi.columns / cell.columns) picks which variants appear, everywhere at once.
+is_roi_decay <- function(y) endsWith(as.character(y), ROI_SFX)
+is_cell_halo <- function(y) endsWith(as.character(y), CELL_SFX)
+PARTNERS <- Filter(Negate(is.null), list(
+  list(key = "desi", sub = "met_met",  label = "Met × Met", tri = TRUE, keep = function(y) rep(TRUE, length(y))),
+  if (ROI_MODE %in% c("both", "binary"))
+    list(key = "roi", sub = "met_roi", label = "Met × ROI (inside ROI)", keep = function(y) !is_roi_decay(y)),
+  if (ROI_MODE %in% c("both", "decay"))
+    list(key = "roi", sub = "met_roi", label = "Met × ROI (distance decay)", keep = is_roi_decay),
+  if (CELL_MODE %in% c("both", "binary"))
+    list(key = "cell", sub = "met_cell", label = "Met × Cell type (at cell)", keep = function(y) !is_cell_halo(y)),
+  if (CELL_MODE %in% c("both", "halo"))
+    list(key = "cell", sub = "met_cell", label = "Met × Cell type (halo)", keep = is_cell_halo),
+  list(key = "gene", sub = "met_gene", label = "Met × Gene", keep = function(y) rep(TRUE, length(y)))
+))
+
+emit_measure <- function(get_tabs, num, measure, legend) {
+  i <- 0
+  for (pt in PARTNERS) {
+    tabs <- lapply(get_tabs(pt$key), function(d) d[pt$keep(d$y_var), , drop = FALSE])
+    tabs <- tabs[vapply(tabs, nrow, integer(1)) > 0]
+    if (length(tabs) == 0) next
+    i <- i + 1
+    cat(sprintf("\n\n## %d.%d %s {.tabset}\n\n", num, i, pt$label))
+    lims <- lims_sym(unlist(lapply(tabs, `[[`, "val")))
+    for (l in names(tabs)) {
+      cat(sprintf("\n\n### %s\n\n", l))
+      ttl <- paste(measure, "|", pt$label, "|", l)
+      if (isTRUE(pt$tri) && !grepl("Moran", measure, ignore.case = TRUE)) print(plot_triangle(tabs[[l]], ttl, lims, legend))
+      else {
+        hm <- plot_feature_hm(tabs[[l]], ttl, lims, legend)
+        nf <- n_distinct(tabs[[l]]$y_var)
+        if (nf <= 6) print_sized(grouped_grob(hm), 5.4 + 1.1 * nf, HM_H) else print_grouped(hm)
+      }
+      cat("\n\n")
+    }
+  }
+  if (i == 0) cat("\n\n_No outputs for this measure._\n\n")
+}
+
+# ---- cells: every cell placed in a pixel when cell_meta has pixel_id ----------
+cm  <- read_out("cell_meta.csv")
+p2c <- read_out("pixel_to_cell_map.csv")
+CELL_SRC <- if (!is.null(cm) && "pixel_id" %in% names(cm) && any(!is.na(cm$pixel_id) & cm$pixel_id != "")) "all" else
+            if (!is.null(cm) && !is.null(p2c)) "radius" else "none"
+cell_px <- switch(CELL_SRC,
+  all    = cm %>% filter(!is.na(pixel_id), pixel_id != "") %>% transmute(pixel_id, cell_type),
+  radius = p2c %>% inner_join(select(cm, sample, cell_idx, cell_type), by = c("sample", "cell_idx")) %>%
+             distinct(sample, cell_idx, .keep_all = TRUE) %>% transmute(pixel_id, cell_type),
+  none   = NULL)
+CELL_TYPES <- if (is.null(cell_px)) character(0) else sort(unique(cell_px$cell_type))
+# "Metabolites by cell type" appears only with cell data; later sections renumber
+HAS_CL   <- !is.null(pix) && length(CELL_TYPES) > 0 && any(pix$pixel_key %in% cell_px$pixel_id)
+
+# ---- patients (pairing sections across conditions) ---------------------------
+DESIGN <- tolower(get_opt(cfg, "design.type", "unpaired"))
+PATIENT <- setNames(SAMPLES, SAMPLES)
+SAMPLE_META <- get_opt(cfg, "design.sample_metadata", NULL)
+if (!is.null(SAMPLE_META)) {
+  sm <- data.table::fread(abs_path(SAMPLE_META), data.table = FALSE, colClasses = "character")
+  if (!all(c("sample", "bio_id", "condition", "sex") %in% names(sm)) || anyDuplicated(sm$sample) ||
+      !all(SAMPLES %in% sm$sample)) stop("Invalid design.sample_metadata; require sample,bio_id,condition,sex")
+  sm <- sm[match(SAMPLES, sm$sample), ]
+  known_bio <- !is.na(sm$bio_id) & nzchar(trimws(sm$bio_id))
+  if (DESIGN == "paired" && any(!known_bio)) stop("Paired analysis requires verified donor IDs")
+  if (any(sm$condition != unname(COND[SAMPLES]))) stop("Metadata and report conditions disagree")
+  PATIENT <- setNames(ifelse(known_bio, sm$bio_id, paste0("unverified_section:", sm$sample)), SAMPLES)
+} else if (DESIGN == "paired") stop("Paired design requires explicit design.sample_metadata; regex pairing is disabled")
+PAT_LEVELS <- unique(unname(PATIENT))
+PAT_SHAPES <- setNames(rep(c(16, 15, 17, 18, 8, 4, 3, 1), length.out = length(PAT_LEVELS)), PAT_LEVELS)
+REF_COND <- COND_LEVELS[1]
+TRT_COND <- if (length(COND_LEVELS) >= 2) COND_LEVELS[2] else NA_character_
+PAIRS <- NULL
+if (DESIGN == "paired" && !is.na(TRT_COND)) {
+  sxs <- tibble(sample = SAMPLES, patient = unname(PATIENT[SAMPLES]), cond = unname(COND[SAMPLES]))
+  PAIRS <- inner_join(filter(sxs, cond == REF_COND) %>% select(patient, ref = sample),
+                      filter(sxs, cond == TRT_COND) %>% select(patient, trt = sample), by = "patient")
+  if (!nrow(PAIRS) || any(duplicated(PAIRS$patient))) PAIRS <- NULL
+}
+pairs_note <- function() cat(sprintf(paste0(
+  "\n\n_Needs two conditions with the same patients in each: set `conditions`, `design.type: paired` and `design.sample_metadata` ",
+  "in the report YAML. This report has %d condition(s): %s._\n\n"),
+  length(COND_LEVELS), paste(COND_LEVELS, collapse = ", ")))
+
+# ---- pixel lattice, hotspots, ratio axes -------------------------------------
+lattice_key <- function(g) {
+  # integer lattice index per pixel, counted from the section's own corner. Pixel centres
+  # often sit at .5 offsets, and R rounds halves to even (17.5 and 18.5 both -> 18), so
+  # rounding the raw coordinates would merge neighbouring pixels.
+  dx <- diff(sort(unique(g$x))); dx <- dx[dx > 1e-6]; sp <- if (length(dx)) min(dx) else 1
+  ix <- round((g$x - min(g$x)) / sp); iy <- round((g$y - min(g$y)) / sp)
+  list(ix = ix, iy = iy, key = ix * 1e6 + iy)
+}
+disk <- function(r) {
+  rr <- ceiling(r); o <- expand.grid(dx = -rr:rr, dy = -rr:rr)
+  o <- o[o$dx^2 + o$dy^2 <= r^2 + 1e-9, ]; o$dx * 1e6 + o$dy
+}
+grow <- function(key, mask, r) if (r <= 0 || !any(mask)) mask else key %in% unique(as.vector(outer(key[mask], disk(r), "+")))
+hot_mask <- function(v) v >= quantile(v, HS_Q, na.rm = TRUE) & v > min(v, na.rm = TRUE)
+# A hotspot must be a patch, not speckle: top-decile pixels kept only where they form a
+# solid block at least HS_W pixels wide in both directions (morphological opening), and
+# patches smaller than HS_MINPX pixels dropped. Anatomy is not required - a hotspot may
+# sit in a cell niche nobody annotated - so its link to anatomy is reported, not imposed.
+HS_W     <- max(1L, as.integer(round(as.numeric(get_opt(cfg, "hotspot.min_width_um", 2 * PX_UM)) / PX_UM)))
+HS_MINPX <- max(1L, as.integer(ceiling(as.numeric(get_opt(cfg, "hotspot.min_area_mm2", 0)) * 1e6 / PX_UM^2)))
+NB8 <- c(-1e6 - 1, -1e6, -1e6 + 1, -1, 1, 1e6 - 1, 1e6, 1e6 + 1)
+open_mask <- function(key, mask, w) {
+  if (w <= 1 || !any(mask)) return(mask)
+  hk <- key[mask]
+  offs <- as.vector(outer(0:(w - 1) * 1e6, 0:(w - 1), "+"))
+  full <- Reduce(`&`, lapply(offs, function(o) (hk + o) %in% hk))
+  if (!any(full)) return(rep(FALSE, length(mask)))
+  key %in% unique(as.vector(outer(hk[full], offs, "+")))
+}
+comp_filter <- function(key, mask, min_px) {
+  if (min_px <= 1 || !any(mask)) return(mask)
+  idx <- which(mask); k <- key[idx]; lab <- seq_along(idx)
+  nbi <- lapply(NB8, function(o) match(k + o, k))
+  repeat {
+    new <- lab
+    for (j in nbi) { ok <- !is.na(j); new[ok] <- pmin(new[ok], lab[j[ok]]) }
+    if (identical(new, lab)) break
+    lab <- new
+  }
+  sz <- table(lab); keep <- lab %in% as.integer(names(sz)[sz >= min_px])
+  out <- rep(FALSE, length(mask)); out[idx[keep]] <- TRUE; out
+}
+hot_clean <- function(v, key) comp_filter(key, open_mask(key, hot_mask(v), HS_W), HS_MINPX)
+HS_RINGS_UM <- sort(as.numeric(unlist(get_opt(cfg, "hotspot.roi_rings_um", list(200, 500)))))
+HS_RINGS_PX <- pmax(1, HS_RINGS_UM / PX_UM)
+ZONE_LEVELS <- c("inside", sprintf("0-%g µm", HS_RINGS_UM[1]),
+                 if (length(HS_RINGS_UM) > 1) sprintf("%g-%g µm", HS_RINGS_UM[1], HS_RINGS_UM[2]))
+roi_zones <- function(g, key) {         # per ROI type: zone of every pixel (NA = further away)
+  out <- list()
+  for (rt in ROI_TYPES) {
+    ins <- g$.comp == rt
+    if (!any(ins)) next
+    z <- rep(NA_character_, nrow(g)); z[ins] <- "inside"
+    g1 <- grow(key, ins, HS_RINGS_PX[1]); z[g1 & !ins] <- ZONE_LEVELS[2]
+    if (length(HS_RINGS_PX) > 1) { g2 <- grow(key, ins, HS_RINGS_PX[2]); z[g2 & !g1] <- ZONE_LEVELS[3] }
+    out[[rt]] <- z
+  }
+  out
+}
+HS_DESC <- sprintf("the top %g%% of pixels (above the floor) that form patches at least %d pixel%s (%s µm) wide in both directions%s",
+                   round(100 * (1 - HS_Q)), HS_W, if (HS_W == 1) "" else "s", format(HS_W * PX_UM),
+                   if (HS_MINPX > 1) sprintf(" and %d pixels in area", HS_MINPX) else "")
+lab_ratio <- function(br) ifelse(br >= 0, paste0("×", 2^br), paste0("×1/", 2^-br))
+x_ratio <- function(l, pad = 0.12) {
+  l <- l[is.finite(l)]; r <- c(min(c(l, -1)), max(c(l, 1)))
+  br <- seq(floor(r[1]), ceiling(r[2])); if (length(br) > 8) br <- br[br %% 2 == 0]
+  scale_x_continuous(breaks = br, labels = lab_ratio(br), expand = expansion(mult = c(0.04, pad)))
+}
+# One row per metabolite: a point per patient, a bar at the geometric mean, and
+# (show_up) how many patients sit above x1.
+ratio_plot <- function(d, xlab, title, subtitle = NULL, show_up = TRUE, facet_cond = FALSE) {
+  d <- d %>% filter(is.finite(value), value > 0) %>%
+    mutate(l2 = log2(value), lab = feat_label(met), grp = group_factor(met))
+  if (!nrow(d)) return(NULL)
+  keys <- c("met", "lab", "grp", if (facet_cond) "cond")
+  s <- d %>% group_by(across(all_of(keys))) %>%
+    summarise(m = mean(l2), lo = min(l2), hi = max(l2), up = sum(l2 > 0), n = n(), .groups = "drop")
+  ord <- s %>% group_by(lab) %>% summarise(o = mean(m)) %>% arrange(o) %>% pull(lab)
+  d$lab <- factor(d$lab, levels = ord); s$lab <- factor(s$lab, levels = ord)
+  p <- ggplot(s, aes(y = lab)) +
+    geom_vline(xintercept = 0, colour = MUTED, linewidth = 0.5) +
+    geom_segment(aes(x = lo, xend = hi, yend = lab), colour = GRIDC, linewidth = 1.6, lineend = "round") +
+    geom_point(data = d, aes(x = l2, shape = patient), colour = SLOT[2], size = 2.6) +
+    geom_point(aes(x = m), shape = 124, size = 6, colour = INK) +
+    scale_shape_manual(values = PAT_SHAPES, name = NULL) +
+    x_ratio(c(d$l2, s$m)) + theme_report(11) +
+    theme(axis.title.y = element_blank(), panel.grid.major.y = element_blank()) +
+    labs(x = xlab, title = title, subtitle = subtitle)
+  if (show_up) p <- p +
+    geom_text(aes(x = Inf, label = paste0(up, "/", n), colour = (up == n | up == 0)),
+              hjust = -0.4, size = 3.3, show.legend = FALSE) +
+    scale_colour_manual(values = c(`TRUE` = INK, `FALSE` = MUTED), guide = "none") +
+    coord_cartesian(clip = "off") + theme(plot.margin = margin(5, 60, 5, 5), legend.box.margin = margin(0, 0, 0, 20))
+  facet_groups(p, if (facet_cond) "cond" else NULL)
+}
+
+lab_ratio2 <- function(b) vapply(b, function(v) if (!is.finite(v)) "" else if (v >= 0)
+  paste0("×", signif(2^v, 2)) else paste0("×1/", signif(2^-v, 2)), character(1))
+# Control | change | treatment layout, used for Moran's I by distance band, region enrichment,
+# anatomical correlations and hotspot neighbourhoods. w: one row per item with x_var, rA and,
+# with two conditions, rB; optional qA/qB (stars), tA/tB (tile text), dr (change, default
+# rB - rA), lab/grp (default: metabolite label and pathway group). pts (optional): one row per
+# donor and item with x_var, patient and d, the donor's change.
+delta_columns <- function(w, A, B = NA_character_, fill_name, sym = "", pts = NULL, ratio = FALSE,
+                          groups = TRUE, delta_title = paste0("Δ", sym)) {
+  w <- w %>% filter(is.finite(rA))
+  if (!nrow(w)) return(NULL)
+  if (!"lab" %in% names(w)) w$lab <- feat_label(w$x_var)
+  if (!"grp" %in% names(w)) w$grp <- if (groups) group_factor(w$x_var) else factor("all")
+  for (k in c("qA", "qB")) if (!k %in% names(w)) w[[k]] <- NA_real_
+  for (k in c("tA", "tB")) if (!k %in% names(w)) w[[k]] <- NA_character_
+  two <- !is.na(B) && "rB" %in% names(w)
+  if (two) w$dr <- if ("dr" %in% names(w)) coalesce(w$dr, w$rB - w$rA) else w$rB - w$rA
+  w$lab <- factor(w$lab, levels = rev(w %>% arrange(grp, desc(rA)) %>% pull(lab) %>% unique()))
+  lim <- lims_sym(c(w$rA, if (two) w$rB))
+  tile <- function(col, qcol, tcol, ttl) ggplot(w, aes(1, lab, fill = .data[[col]])) +
+    geom_tile(colour = "white", linewidth = 0.6) +
+    geom_text(aes(label = ifelse(is.na(.data[[tcol]]), sig_stars(.data[[qcol]]), .data[[tcol]])),
+              size = 2.6, colour = INK2) +
+    fill_div(lim, fill_name, labels = if (ratio) lab_ratio2 else waiver()) +
+    scale_x_continuous(expand = c(0, 0)) + theme_report(11) +
+    theme(axis.title = element_blank(), axis.text.x = element_blank(), panel.grid = element_blank(),
+          plot.title = element_text(hjust = 0.5, size = 14)) + labs(title = ttl)
+  hide_strip <- theme(strip.text.y.left = element_blank(), strip.background.y = element_blank())
+  hide_y <- theme(axis.text.y = element_blank())
+  fg <- function(p) facet_groups(p) + hide_strip
+  # coloured pathway blocks as a panel of their own, so they line up with the rows
+  gpanel <- NULL
+  if (groups && GROUPED) {
+    gl <- w %>% count(grp) %>% mutate(y = (n + 1) / 2,
+                                      ink = ifelse(GROUP_COLS[as.character(grp)] %in% c("#eda100", NEUTRAL), INK, "white"))
+    gpanel <- ggplot(w, aes(0.5, lab)) + geom_blank() +
+      geom_rect(data = gl, aes(xmin = 0, xmax = 1, ymin = 0.5, ymax = n + 0.5, fill = grp), inherit.aes = FALSE) +
+      geom_text(data = gl, aes(x = 0.5, y = y, label = str_wrap(as.character(grp), 8), colour = ink),
+                inherit.aes = FALSE, fontface = "bold", size = 3.3, lineheight = 0.9) +
+      scale_fill_manual(values = GROUP_COLS, guide = "none") + scale_colour_identity() +
+      scale_x_continuous(expand = c(0, 0)) +
+      facet_grid(grp ~ ., scales = "free_y", space = "free_y") +
+      theme_void() + theme(strip.text = element_blank(), panel.spacing.y = unit(4, "pt"),
+                           plot.title = element_text(size = 14)) + labs(title = " ")
+  }
+  pA <- fg(tile("rA", "qA", "tA", A))
+  if (!two) {
+    p <- if (is.null(gpanel)) pA else gpanel + pA + plot_layout(widths = c(0.35, 1), guides = "collect")
+    return(list(plot = p, w = w, B = NA_character_))
+  }
+  top <- w %>% filter(is.finite(dr)) %>% arrange(desc(abs(dr))) %>% slice_head(n = 2) %>% pull(lab) %>% as.character()
+  xm <- max(abs(c(w$dr, if (!is.null(pts)) pts$d)), 0.05, na.rm = TRUE) * 1.15
+  pD <- ggplot(w, aes(dr, lab)) +
+    geom_vline(xintercept = 0, colour = MUTED, linetype = "dashed", linewidth = 0.4)
+  if (!is.null(pts) && nrow(pts)) {
+    pts <- pts %>% mutate(lab = factor(feat_label(x_var), levels = levels(w$lab)),
+                          grp = w$grp[match(x_var, w$x_var)]) %>% filter(!is.na(lab), is.finite(d))
+    pD <- pD + geom_point(data = pts, aes(d, lab, shape = patient), colour = INK2, alpha = 0.65, size = 1.7) +
+      scale_shape_manual(values = PAT_SHAPES, name = NULL)
+  }
+  pD <- pD +
+    geom_point(aes(colour = ifelse(as.character(lab) %in% top, ifelse(dr > 0, "up", "down"), "other"),
+                   size = as.character(lab) %in% top), show.legend = FALSE) +
+    scale_colour_manual(values = c(up = DIV_HI, down = DIV_LO, other = INK)) +
+    scale_size_manual(values = c(`TRUE` = 3.6, `FALSE` = 1.8)) +
+    (if (ratio) scale_x_continuous(limits = c(-xm, xm), breaks = pretty(c(-xm, xm), 4), labels = lab_ratio2) else
+       scale_x_continuous(limits = c(-xm, xm))) +
+    theme_report(11) + theme(axis.title = element_blank(), panel.grid.major.y = element_blank(),
+                             plot.title = element_text(hjust = 0.5, size = 14)) +
+    labs(title = delta_title)
+  pD <- fg(pD) + hide_y
+  pB <- fg(tile("rB", "qB", "tB", B)) + hide_y
+  p <- if (is.null(gpanel)) pA + pD + pB + plot_layout(widths = c(1, 1.4, 1), guides = "collect") else
+    gpanel + pA + pD + pB + plot_layout(widths = c(0.65, 1, 1.4, 1), guides = "collect")
+  list(plot = p, w = w, B = B)
+}
+# A figure with its own size, inside a chunk whose other figures share one size.
+FIG_TMP <- file.path(tempdir(), "corrmsi_figures"); dir.create(FIG_TMP, showWarnings = FALSE)
+grouped_grob <- function(p) {
+  g <- if (inherits(p, "patchwork")) patchwork::patchworkGrob(p) else ggplotGrob(p)
+  if (GROUPED) recolour_strips(g) else g
+}
+print_sized <- function(p, w, h, res = 160) {
+  f <- tempfile("fig_", tmpdir = FIG_TMP, fileext = ".png")
+  grDevices::png(f, width = w, height = h, units = "in", res = res, type = "cairo")
+  if (inherits(p, "gtable") || inherits(p, "grob")) { grid::grid.newpage(); grid::grid.draw(p) } else print(p)
+  grDevices::dev.off()
+  cat(sprintf("\n\n![](%s){width=%d%%}\n\n", normalizePath(f, winslash = "/"), round(min(100, 100 * w / 12))))
+}
+
+N_MET <- max(length(MET_COLS), 10)
+HM_H  <- max(6, min(14, 2 + N_MET * 0.22))
+GRP_EXTRA <- if (GROUPED) 0.2 * length(GROUP_LEVELS) else 0
+RATIO_H <- max(4.5, min(20, 1.8 + N_MET * 0.27 + GRP_EXTRA))
+REG_H   <- max(5, min(26, 1.8 + N_MET * max(1, length(ROI_TYPES)) * 0.17 + GRP_EXTRA))
+km <- function(units) sprintf("%.1f mm", units * PX_UM / 1000)
+
+# ---- statistics units (stats.level): pixel | roi | patient ----------------------
+# roi = ROI polygons plus outside-ROI blocks of about the same size; patient = one value
+# per section and compartment. Every test and the unit-level Spearman / Pearson use them.
+# ---- tissue pixels only (tissue.mask) and genes where a pixel has no cells (genes.no_cells) ----
+# Fine rasters put many pixels on airspace: no tissue, no signal, no cells, gene value 0.
+# Left in, "tissue present or not" makes every metabolite correlate with every gene and ROI.
+TISSUE_MASK    <- tolower(as.character(get_opt(cfg, "tissue.mask", "none")))     # none | cells
+TISSUE_R       <- as.numeric(get_opt(cfg, "tissue.radius_px", 1))
+GENES_NO_CELLS <- tolower(as.character(get_opt(cfg, "genes.no_cells", "zero")))  # zero | na
+TISSUE_NOTE <- "all pixels"
+TISSUE_MASKED <- FALSE
+MASKED_RUN <- FALSE
+if (TISSUE_MASK != "none") stop("Report-side tissue masks are disabled. Supply an independent analysis.mask_path to the Python pipeline and rerun all outputs on the same mask; set report tissue.mask: none.")
+if (!is.null(pix) && length(GENE_COLS) && GENES_NO_CELLS == "na") {
+  if (!"QC__n_cells" %in% names(pix)) stop("genes.no_cells: na requires an updated pipeline export with actual QC__n_cells; transcripts are not a cell-presence mask")
+  no_cells <- !is.finite(pix$QC__n_cells) | pix$QC__n_cells == 0
+  pix[no_cells, GENE_COLS] <- NA
+  TISSUE_NOTE <- paste0(TISSUE_NOTE, "; no-cell gene values are NA, using actual assigned cell counts")
+}
+manifest_path <- file.path(OUT_DIR, "run_manifest.json")
+if (file.exists(manifest_path)) {
+  manifest <- jsonlite::fromJSON(manifest_path)
+  MASKED_RUN <- isTRUE(manifest$mask$applied)
+  TISSUE_NOTE <- paste0(TISSUE_NOTE, if (isTRUE(manifest$mask$applied))
+    "; independently defined pipeline tissue mask is used by every analytical output" else
+    "; no tissue mask: every pixel of the grid is analysed")
+}
+
+R_CORR <- TISSUE_MASKED || GENES_NO_CELLS == "na"     # pixel-level correlations computed here, not read
+
+STATS_LEVEL <- tolower(get_opt(cfg, "stats.level", "roi"))
+if (!STATS_LEVEL %in% c("pixel", "roi", "patient")) STATS_LEVEL <- "roi"
+# p_values in the report YAML (default true) decides whether p-values, stars and intervals are shown
+P_VALUES <- !isFALSE(as.logical(get_opt(cfg, "p_values", TRUE)))
+SHOW_STARS <- P_VALUES
+if (!is.null(pix)) {
+  pix$.comp <- ifelse(in_roi_of(pix$annotation), roi_group_of(pix$annotation), OUTSIDE_COMPARTMENT)
+  for (rt_ in ROI_TYPES) pix[[paste0(ROI_PREFIX, rt_)]] <- as.numeric(pix$.comp == rt_)
+}
+FEAT_COLS <- if (is.null(pix)) character(0) else
+  names(pix)[is_feature_col(names(pix)) & vapply(pix, is.numeric, logical(1))]
+roi_px <- if (is.null(pix)) integer(0) else (pix %>% filter(.comp != OUTSIDE_COMPARTMENT) %>% count(sample, annotation))$n
+PB_OPT <- get_opt(cfg, "stats.outside_roi_block", get_opt(cfg, "stats.parenchyma_block", "auto"))
+PB <- if (!identical(PB_OPT, "auto")) as.integer(PB_OPT) else
+      if (length(roi_px)) max(3L, as.integer(round(sqrt(median(roi_px))))) else 3L
+unit_id <- function(g, s, level) switch(level,     # unit of each pixel of section s
+  pixel   = g$pixel_key,
+  patient = paste(s, g$.comp, sep = "::"),
+  roi     = { lk <- lattice_key(g)
+              ifelse(g$.comp == OUTSIDE_COMPARTMENT,
+                     paste0(s, "::outside-ROI::", floor(lk$ix / PB), "_", floor(lk$iy / PB)),
+                     paste0(s, "::", g$annotation)) })
+build_units <- function(level) {
+  if (is.null(pix) || !length(MET_COLS)) return(NULL)
+  cols <- c(MET_COLS, FEAT_COLS)
+  u <- bind_rows(lapply(SAMPLES, function(s) {
+    g <- pix[pix$sample == s, , drop = FALSE]
+    id <- unit_id(g, s, level)
+    cnt <- rowsum(rep(1, nrow(g)), id)[, 1]
+    X <- as.matrix(g[, cols, drop = FALSE])
+    nn <- rowsum((!is.na(X)) * 1, id)
+    m <- rowsum(X, id, na.rm = TRUE) / pmax(nn, 1); m[nn == 0] <- NA
+    bind_cols(tibble(unit = names(cnt), sample = s, comp = g$.comp[match(names(cnt), id)], n_px = unname(cnt)),
+              as_tibble(m, .name_repair = "minimal"))
+  }))
+  u <- mutate(u, cond = unname(COND[sample]), patient = unname(PATIENT[sample]))
+  if (level == "roi") u <- filter(u, comp != OUTSIDE_COMPARTMENT | n_px >= max(3, PB^2 / 2))
+  u
+}
+UNITS_ROI <- build_units("roi")
+UNITS <- if (STATS_LEVEL == "roi") UNITS_ROI else build_units(STATS_LEVEL)
+UNIT_DESC <- switch(STATS_LEVEL,
+  pixel   = "single pixels (p-values treat neighbouring pixels as independent, so nearly everything is significant)",
+  roi     = sprintf("ROI polygons plus outside-ROI blocks of %d×%d pixels (%s)", PB, PB, km(PB)),
+  patient = "one value per section and compartment")
+
+# correlations across units, laid out like the pipeline's spearman/pearson CSVs
+corr_units <- function(u, method) {
+  if (is.null(u) || !nrow(u)) return(NULL)
+  sets <- list()
+  if (STATS_LEVEL != "patient") for (s in SAMPLES) sets[[s]] <- s
+  for (cn in COND_LEVELS) {
+    ss <- names(COND)[COND == cn]
+    if (length(ss) > 1 || STATS_LEVEL == "patient") sets[[paste(ss, collapse = "+")]] <- ss
+  }
+  ycols <- c(MET_COLS, FEAT_COLS)
+  out <- bind_rows(lapply(names(sets), function(nm) {
+    d <- u[u$sample %in% sets[[nm]], , drop = FALSE]
+    if (nrow(d) < 4) return(NULL)
+    A <- as.matrix(d[, MET_COLS]); B <- as.matrix(d[, ycols])
+    r <- suppressWarnings(cor(A, B, method = method, use = "pairwise.complete.obs"))
+    N <- crossprod((!is.na(A)) * 1, (!is.na(B)) * 1)
+    tibble(sample_set = nm, x_var = rep(rownames(r), times = ncol(r)),
+           y_var = rep(colnames(r), each = nrow(r)), n = as.vector(N), stat = as.vector(r))
+  }))
+  if (!nrow(out)) return(NULL)
+  out %>% filter(x_var != y_var, !(y_var %in% MET_COLS & x_var > y_var), is.finite(stat), n >= 4) %>%
+    mutate(p = NA_real_,
+           key = ifelse(y_var %in% MET_COLS, "desi", ifelse(startsWith(y_var, ROI_PREFIX), "roi",
+                 ifelse(startsWith(y_var, CELL_PREFIX), "cell", "gene")))) %>%
+    group_by(sample_set, key) %>% mutate(q_p = p.adjust(p, "BH")) %>% ungroup()
+}
+.ct_cache <- new.env()
+stat_table <- function(method, key) {
+  if (STATS_LEVEL == "pixel" && !R_CORR) {
+    d <- read_out(sprintf("%s_desi_vs_%s.csv", method, key))
+    if (!is.null(d)) { d$p <- NA_real_; d$q_p <- NA_real_ }
+    return(d)
+  }
+  if (is.null(.ct_cache[[method]])) .ct_cache[[method]] <- corr_units(UNITS, method) %||% tibble()
+  d <- .ct_cache[[method]]
+  if (!nrow(d)) return(NULL)
+  d <- d[d$key == key, , drop = FALSE]
+  if (nrow(d)) d else NULL
+}
+
+# ---- metabolite ratios (ratios: in the report YAML) ----------------------------
+RATIO_DEFS <- Filter(function(r) length(r) == 2 && all(r %in% MET_COLS),
+                     lapply(get_opt(cfg, "ratios", list()), function(r) as.character(unlist(r))))
+RATIO_NAMES <- vapply(RATIO_DEFS, function(r) paste(r[1], "/", r[2]), character(1))
+if (length(RATIO_DEFS)) {
+  grp_map[RATIO_NAMES] <- "Ratio"
+  disp[RATIO_NAMES] <- vapply(RATIO_DEFS, function(r) paste(feat_label(r[1]), "/", feat_label(r[2])), character(1))
+  GROUP_LEVELS <- c(GROUP_LEVELS, "Ratio"); GROUP_COLS <- c(GROUP_COLS, Ratio = INK2); GROUPED <- TRUE
+}
+# ---- which sections appear, and their numbers -------------------------------------
+# sections: in the report YAML - auto (default) shows a section when the data allow it;
+# true / false force it. Treatment-only views need a second condition.
+TWO_COND <- !is.na(TRT_COND)
+sec_on <- function(key, auto) {
+  v <- get_opt(cfg, paste0("sections.", key), "auto")
+  if (is.character(v) && tolower(v) == "auto") auto else isTRUE(as.logical(v))
+}
+SHOW_TISSUE_AVG <- sec_on("tissue_average", TWO_COND)    # treated / control per patient
+SHOW_ROC        <- sec_on("roc", FALSE)               # treated vs control ROI classifier
+SHOW_AC         <- sec_on("anatomical_corr", TWO_COND)   # control | change | treated
+SHOW_CL         <- sec_on("cell_levels", HAS_CL) && HAS_CL
+SEC_KEYS <- c("clustering", "hotspot_overview", "treatment", "regions", "anatomical_corr", "spearman",
+              "pearson", "moran", "tiles", "lisa", "neighbourhoods", "cell_levels", "roi_groups",
+              "pca", "xy", "tables", "session")
+SHOW <- setNames(rep(TRUE, length(SEC_KEYS)), SEC_KEYS)
+SHOW[["anatomical_corr"]] <- SHOW_AC; SHOW[["cell_levels"]] <- SHOW_CL
+SEC <- setNames(cumsum(SHOW), SEC_KEYS)
+sec <- function(k) unname(SEC[[k]])
+SUB3 <- c(tissue = SHOW_TISSUE_AVG, model = TRUE, ratios = TRUE, roc = SHOW_ROC)
+sub3 <- function(k) sprintf("%d.%d", sec("treatment"), cumsum(SUB3)[[k]])
+SEC3_TITLE <- if (TWO_COND) "Treatment effect" else "Compartments and ratios"
+
+unit_eps <- function(v) { pv <- v[is.finite(v) & v > 0]; if (length(pv)) min(pv) / 2 else 1e-9 }
+lr_of <- function(df, m) log2(df[[m]] + unit_eps(UNITS_ROI[[m]] %||% df[[m]]))
+unit_feature <- function(df, f) {          # log2 value per unit: a metabolite or a ratio
+  if (f %in% RATIO_NAMES) { r <- RATIO_DEFS[[match(f, RATIO_NAMES)]]; lr_of(df, r[1]) - lr_of(df, r[2]) }
+  else lr_of(df, f)
+}
+```
+
+# Overview {.tabset}
+
+## Run
+
+```{r overview}
+meta <- read_out("run_metadata.csv")
+lisa_found <- LISA_DIRS[dir.exists(LISA_DIRS)]
+# Paths with forward slashes: pandoc reads "\results", "\spatial" ... as LaTeX commands and drops them
+fwd <- function(p) gsub("\\", "/", p, fixed = TRUE)
+rows <- tibble(
+  item  = c("report config", "results folder", "LISA map folders", "sections", "metabolites", "pixels used", "statistics unit"),
+  value = c(fwd(CFG_PATH), fwd(OUT_DIR),
+            if (length(lisa_found)) paste(fwd(lisa_found), collapse = "; ") else "none found",
+            paste(SAMPLES, collapse = ", "), length(MET_COLS), TISSUE_NOTE, UNIT_DESC))
+if (!is.null(meta) && ncol(meta) >= 2) {
+  meta <- meta[, 1:2]; names(meta) <- c("item", "value")
+  meta <- mutate(meta, item = as.character(item), value = as.character(value))
+  meta$value <- ifelse(grepl("path|dir|folder", meta$item), fwd(meta$value), meta$value)
+  rows <- bind_rows(rows, meta)
+}
+knitr::kable(rows, format = "html", col.names = c("", ""), table.attr = "class='table table-condensed'")
+```
+
+## How to read
+
+```{r definitions}
+roi_r  <- get_opt(pipe, "roi.distance_halo.radius", NA)
+cell_r <- as.numeric(get_opt(pipe, "cell.radius_assignment.halo.radius", NA))
+scal   <- as.numeric(get_opt(pipe, "cell.radius_assignment.cell_radius_scalar", 1))
+cell_n <- identical(get_opt(pipe, "cell.radius_assignment.pixel_feature_mode", "onehot_any"), "counts")
+at_cell <- if (identical(get_opt(pipe, "cell.radius_assignment.feature_assignment", "radius"), "centroid")) {
+  if (cell_n) "Number of cells of that type whose centre lies in the pixel." else "1 if a cell of that type has its centre in the pixel."
+} else sprintf(if (cell_n) "Number of cells of that type within %g× their own radius of the pixel centre." else
+  "1 if a cell of that type lies within %g× its own radius of the pixel centre.", scal)
+# runs from 25 Nov 2026 start the halo at the true cell radius; earlier runs at scalar x radius
+halo_true <- file.exists(manifest_path) && identical(jsonlite::fromJSON(manifest_path)$settings$cell_halo_edge, "true_radius") ||
+  identical(get_opt(pipe, "cell.radius_assignment.halo.edge", NULL), "cell_radius")
+halo_txt <- if (is.na(cell_r)) "Gaussian decay away from those cells." else if (halo_true)
+  sprintf("1 inside a cell of that type (its true radius, from its area); beyond the cell boundary a Gaussian decay reaching zero %g µm further - the same width for every cell type.", cell_r * PX_UM) else
+  sprintf("1 within %g× a cell's own radius; beyond that a Gaussian decay reaching zero %g µm further (halo of a run from before 25 Nov 2026).", scal, cell_r * PX_UM)
+tibble(
+  term = c("Pixel", "ROI (inside ROI)", "ROI (distance decay)", "Cell type (at cell)",
+           "Cell type (halo)", "Gene", "Hotspot", "q / stars"),
+  meaning = c(
+    sprintf("One DESI pixel, %g µm.", PX_UM),
+    sprintf("1 if the pixel lies inside an ROI polygon of that type (labels grouped by %s).", ROI_REGEX),
+    if (is.na(roi_r)) "Gaussian decay away from the ROI." else
+      sprintf("Gaussian decay away from the ROI edge, reaching zero at %s.", km(roi_r)),
+    at_cell,
+    halo_txt,
+    "Mean expression of the cells linked to the pixel.",
+    paste0("Per metabolite and section: ", HS_DESC, ". Scattered bright pixels are not a hotspot."),
+    if (SHOW_STARS) paste0("Benjamini-Hochberg FDR. * q<0.05  ** q<0.01  *** q<0.001",
+      if (STATS_LEVEL == "pixel") ". At pixel level neighbouring pixels are not independent, so most tests pass." else "") else
+      "Not shown: p_values is false in the report YAML, so the report is descriptive.")
+) %>% knitr::kable(format = "html", col.names = c("", ""), table.attr = "class='table table-condensed'")
+```
+
+## Sections
+
+```{r sections}
+if (!is.null(pix)) {
+  pix %>% mutate(in_roi = in_roi_of(annotation)) %>%
+    group_by(sample) %>%
+    summarise(condition = unname(COND[first(sample)]), pixels = n(),
+              roi_polygons = n_distinct(annotation[in_roi]), pixels_in_roi = sum(in_roi),
+              .groups = "drop") %>%
+    knitr::kable(format.args = list(big.mark = ","))
+}
+```
+
+## QC overlays {.tabset}
+
+```{r qc, results='asis'}
+qc <- list.files(file.path(OUT_DIR, "qc"), "\\.png$", full.names = TRUE)
+if (length(qc) == 0) cat("No QC images in `qc/`.\n\n")
+for (f in qc) {
+  cat(sprintf("\n\n### %s\n\n", tools::file_path_sans_ext(basename(f))))
+  cat(sprintf("![](%s){width=100%%}\n\n", normalizePath(f, winslash = "/")))
+}
+```
+
+---
+
+# `r sec('clustering')`. Spatial structure {.tabset}
+
+*How each metabolite is arranged in the section - a smooth field, scattered bright pixels or
+connected patches - and over what distance neighbouring pixels stay alike.
+`r if (P_VALUES) "Intervals and p-values follow the rules in 1.1." else "p_values is false in the report YAML, so every value in this section is descriptive."`*
+
+```{r spatial-structure-compute, include=FALSE}
+SS_REPORT_DIR <- Sys.getenv("CORRMSI_REPORT_DIR", unset = "")
+if (!nzchar(SS_REPORT_DIR)) SS_REPORT_DIR <- dirname(normalizePath(knitr::current_input(dir = TRUE), winslash = "/", mustWork = TRUE))
+SS_HELPER <- file.path(SS_REPORT_DIR, "spatial_structure.R")
+source(SS_HELPER, local = TRUE, encoding = "UTF-8")
+source(file.path(SS_REPORT_DIR, "spatial_reading_guide.R"), local = TRUE, encoding = "UTF-8")
+ss_cfg <- get_opt(cfg, "spatial_structure", list())
+# p_values (report YAML) decides whether intervals and p-values are computed here;
+# spatial_structure.inference only chooses how (biological, or selected_units)
+ss_cfg$p_values <- P_VALUES
+ss_cfg$inference <- if (!P_VALUES) "none" else
+  if (identical(get_opt(ss_cfg, "inference", "biological"), "selected_units")) "selected_units" else "biological"
+ss_cfg$design <- DESIGN
+ss_cfg$reference <- get_opt(ss_cfg, "reference", REF_COND)
+ss_cfg$treatment <- get_opt(ss_cfg, "treatment", TRT_COND)
+# No implicit 100-µm fallback: a declared pipeline scale is provisional until verified.
+ss_cfg$pixel_size_um <- get_opt(ss_cfg, "pixel_size_um", get_opt(pipe, "roi.distance_halo.physical_pixel_size_um", NULL))
+ss_cfg$roi_exclude_regex <- get_opt(ss_cfg, "roi_exclude_regex", ROI_EXCLUDE)
+ss_cfg$outside_labels <- get_opt(ss_cfg, "outside_labels", c("", "outside", OUTSIDE_COMPARTMENT, "none", "NA"))
+# maps for every metabolite (dropdown in the maps subsection) unless the report YAML names some
+if (!length(unlist(get_opt(ss_cfg, "map_features", list())))) ss_cfg$map_features <- MET_COLS
+ss_dest <- get_opt(ss_cfg, "output_dir", NULL)
+if (is.null(ss_dest)) {
+  report_dest <- abs_path(cfg$output_dir)
+  if (is.null(report_dest)) report_dest <- file.path(OUT_DIR, "report")
+  ss_dest <- file.path(report_dest, "spatial_structure")
+}
+ss_cfg$output_dir <- abs_path(ss_dest)
+ss_meta <- if (!is.null(SAMPLE_META)) sm else data.frame(sample = SAMPLES,
+  bio_id = NA_character_, condition = unname(COND[SAMPLES]), sex = NA_character_)
+SS <- NULL
+if (isTRUE(get_opt(ss_cfg, "enabled", TRUE)) && !is.null(pix) && length(MET_COLS)) {
+  SS <- ss_cached(pix, MET_COLS, ss_meta, ss_cfg,
+    file.path(OUT_DIR, "pixels_with_annotation_combined.csv"), SS_HELPER)
+}
+ss_print <- function(p) if (!is.null(p)) print(p)
+ss_one <- function(f) { z <- SS; z$settings$plot_features <- f; z }     # one metabolite
+ss_label <- function(p) if (is.null(p)) NULL else
+  p + facet_wrap(~feature, labeller = as_labeller(function(x) feat_label(x)))
+SS_FEATS <- if (is.null(SS)) character(0) else MET_SORTED[MET_SORTED %in% unique(SS$profiles$feature)]
+SS_TWO <- !is.null(SS) && TWO_COND && nrow(SS$contrasts) > 0
+MAP_H <- if (MULTI) 7 else 5
+```
+
+## `r sec('clustering')`.1 Method and settings
+
+**Moran's I** compares every pixel with its neighbours. Each pixel is standardised over its
+section, `z = (signal − section mean) / SD`, and `z̄` is the mean `z` of its neighbours:
+
+<p style="text-align:center"><code>I = mean over pixels of ( z × z̄ )</code></p>
+
+- **I near +1**: neighbours alike - large smooth regions or coherent patches.
+- **I near 0**: no spatial order (the exact no-order value is −1/(n − 1), about 0).
+- **I below 0**: neighbours unlike - an alternating, checkerboard-like pattern.
+
+*Example.* Ten pixels in a strip, `1 1 1 1 1 9 9 9 9 9`: mean 5 and SD 4, so `z = −1` on the
+dim half and `+1` on the bright half. With left and right neighbours, eight pixels only have
+neighbours on their own side (`z × z̄ = 1`), while the two pixels at the boundary have one of
+each (`z̄ = 0`): `I = 8 / 10 = 0.8`. The alternating strip `1 9 1 9 …` gives `I = −1`.
+Bright-next-to-bright and dim-next-to-dim both raise I.
+
+**Distance bands.** I is calculated separately for rings of neighbour distance. `0–150 µm`
+compares each pixel with neighbours up to 150 µm away (with 100 µm pixels, the 8 touching
+pixels); `150–300 µm` uses only neighbours between 150 and 300 µm away, and so on. A metabolite
+laid out in large regions stays positive into the far bands; speckle falls to about 0 after
+the first band.
+
+**Treatment difference.** `ΔI = I(treatment) − I(control)` in the same band - per donor and
+then averaged for paired donors, or the difference of the group means for independent animals.
+Example: I = 0.30 in control and 0.45 after treatment gives ΔI = +0.15, so pixels in that band
+are more alike after treatment. ΔI describes spatial order, not amount.
+
+Weights are row-standardised (each neighbour of a pixel counts equally); holes and missing
+pixels stay missing; a uniform map has no I. Intervals and p-values are shown when `p_values` is
+true in the report YAML (the default). They compare animals or donors, so they need at least two
+per condition, and with few of them the intervals are wide.
+
+```{r spatial-range-guide, results='asis'}
+if (!is.null(SS)) {
+  print(knitr::kable(sr_band_table(SS), col.names = c("Pixels compared", "Range within this report", "Meaning")))
+  if (!isTRUE(SS$settings$physical_scale_verified)) cat("\n\nDistances are nominal until the acquisition pitch and units are verified.\n\n")
+}
+note <- get_opt(cfg, "reading_guide.note", NULL)
+if (!is.null(note)) cat("\n\n**Preview context:** ", note, "\n\n", sep = "")
+```
+
+```{r spatial-structure-settings, results='asis'}
+if (is.null(SS)) cat("Spatial structure is disabled or there are no metabolite pixels.\n\n") else {
+  html_tab <- function(d, ...) { cat("\n\n"); print(knitr::kable(d, format = "html", table.attr = "class='table table-condensed'", ...)); cat("\n\n") }
+  html_tab(data.frame(setting = c("Distance mode", "Distance breaks (µm)", "Primary upper bound (µm)",
+    "Replicate view", "Inference unit", "Common analysis grid (µm)", "Mask / physical scale verified", "Selected units used"),
+    value = c(SS$settings$distance_mode, paste(SS$settings$breaks_um, collapse = ", "), SS$settings$primary_upper_um,
+      SS$settings$replicate_level, SS$settings$inference,
+      if (is.null(SS$settings$common_grid_um)) "native; different supports block tests" else SS$settings$common_grid_um,
+      paste(SS$settings$input_mask_verified, SS$settings$physical_scale_verified, sep = " / "), nrow(SS$units))),
+    col.names = c("Setting", "Value"))
+  if (nrow(SS$contrasts)) {
+    reasons <- unique(SS$contrasts$test_status[SS$contrasts$test_status != "ok"])
+    if (length(reasons)) cat("\n\n**Unavailable tests / quality flags:** ", paste(reasons, collapse = "; "), ".\n\n", sep = "")
+  }
+  if (SS$settings$inference == "selected_units") cat("\n\n**Exploratory assumption: selected points are treated as independent. The point count is not the number of independent animals or donors.**\n\n")
+  qc <- SS$qc
+  qc_names <- c(sample = "Section", bio_id = "Donor / animal", condition = "Condition",
+                native_pixel_um = "Native pixel (µm)", analysis_pixel_um = "Analysis pixel (µm)",
+                n_input_pixels = "Input pixels", n_analysis_pixels = "Pixels analysed",
+                source_step_x = "Grid step x", source_step_y = "Grid step y",
+                physical_scale_verified = "Scale verified", input_mask_verified = "Mask verified")
+  html_tab(qc, col.names = ifelse(names(qc) %in% names(qc_names), qc_names[names(qc)], gsub("_", " ", names(qc))),
+           format.args = list(big.mark = ","))
+}
+```
+
+## `r sec('clustering')`.2 Autocorrelation by distance {.tabset .tabset-dropdown}
+
+*Choose a metabolite. Left: Moran's I in each distance band; thin lines = donors/animals
+(sections when IDs are unverified), thick line = condition mean.`r if (SS_TWO) paste0(" Right: ΔI per band, ", TRT_COND, " − ", REF_COND, ".") else ""`
+A curve still positive in the last band shows order beyond the largest distance tested; the band
+where it reaches about 0 is the scale of the pattern, not a diffusion distance.*
+
+```{r spatial-structure-profile, results='asis', fig.width=12, fig.height=4.6}
+for (f in SS_FEATS) {
+  cat("\n\n### ", met_tab_label(f), "\n\n", sep = "")
+  one <- ss_one(f)
+  a <- ss_label(ss_profile_plot(one))
+  b <- if (SS_TWO) ss_label(ss_effect_plot(one)) else NULL
+  if (!is.null(a)) a <- a + labs(subtitle = NULL)     # the text above explains lines and bars
+  if (!is.null(b)) b <- b + labs(subtitle = NULL)
+  if (!is.null(a) && !is.null(b)) print(a + b) else ss_print(if (is.null(a)) b else a)
+  cat("\n\n")
+}
+if (!length(SS_FEATS)) cat("\n\n_No distance profiles: spatial structure is disabled or there are no metabolites._\n\n")
+```
+
+## `r sec('clustering')`.3 `r if (SS_TWO) paste(REF_COND, "vs", TRT_COND, "by distance band") else "Moran's I by distance band"`
+
+```{r spatial-structure-bands, results='asis'}
+# One view of every metabolite and distance band. Paired designs use only donors with both
+# conditions, so the two means and the mean change come from the same donors.
+LOW_DET <- as.numeric(get_opt(cfg, "metabolites.low_detection_fraction", 0.10))
+band_lab <- function(lo, up) if (identical(SS$settings$distance_mode, "cumulative"))
+  sprintf("≤ %g µm", up) else sprintf("%g–%g µm", lo, up)
+bs <- NULL; LOW_FEATS <- character(0)
+PAIRED_BANDS <- SS_TWO && DESIGN == "paired"
+if (!is.null(SS)) {
+  bv <- SS$biological_values
+  d  <- bv %>% filter(metric == "moran_I", is.finite(value), feature %in% SS_FEATS, !is.na(upper_um))
+  det <- bv %>% filter(metric == "above_zero_fraction", is.finite(value), feature %in% SS_FEATS) %>%
+    group_by(feature, condition) %>% summarise(v = mean(value), .groups = "drop") %>%
+    group_by(feature) %>% summarise(v = min(v), .groups = "drop")
+  LOW_FEATS <- det$feature[det$v < LOW_DET]
+  if (nrow(d) && PAIRED_BANDS) {
+    w <- d %>% filter(condition %in% c(REF_COND, TRT_COND), !is.na(bio_id), nzchar(bio_id)) %>%
+      group_by(feature, lower_um, upper_um, bio_id, condition) %>% summarise(value = mean(value), .groups = "drop") %>%
+      pivot_wider(names_from = condition, values_from = value)
+    if (all(c(REF_COND, TRT_COND) %in% names(w))) bs <- w %>%
+      filter(is.finite(.data[[REF_COND]]), is.finite(.data[[TRT_COND]])) %>%
+      mutate(delta = .data[[TRT_COND]] - .data[[REF_COND]]) %>%
+      group_by(feature, lower_um, upper_um) %>%
+      summarise(a = mean(.data[[REF_COND]]), b = mean(.data[[TRT_COND]]), n = n(),
+                agree = n() >= 2 && (all(delta > 0) || all(delta < 0)), .groups = "drop")
+  } else if (nrow(d) && SS_TWO) {
+    bs <- d %>% filter(condition %in% c(REF_COND, TRT_COND)) %>% group_by(feature, lower_um, upper_um) %>%
+      summarise(a = mean(value[condition == REF_COND]), b = mean(value[condition == TRT_COND]),
+                n = min(sum(condition == REF_COND), sum(condition == TRT_COND)),
+                agree = n >= 2 && (min(value[condition == TRT_COND]) > max(value[condition == REF_COND]) ||
+                                   max(value[condition == TRT_COND]) < min(value[condition == REF_COND])),
+                .groups = "drop") %>% filter(is.finite(a), is.finite(b))
+  } else if (nrow(d)) {
+    bs <- d %>% group_by(feature, lower_um, upper_um) %>% summarise(a = mean(value), n = n(), .groups = "drop")
+  }
+}
+if (is.null(bs) || !nrow(bs)) {
+  cat("\n\n_No Moran's I by distance band: spatial structure is disabled or there are no metabolites._\n\n")
+} else {
+  two <- "b" %in% names(bs)
+  bs <- bs %>% mutate(band = band_lab(lower_um, upper_um), low = feature %in% LOW_FEATS,
+                      lab = paste0(feat_label(feature), ifelse(low, " †", "")), grp = group_factor(feature))
+  bs$band <- factor(bs$band, levels = unique(bs$band[order(bs$upper_um, bs$lower_um)]))
+  bs$lab  <- factor(bs$lab, levels = rev(unique(bs$lab[order(match(bs$feature, MET_SORTED))])))
+  if (two) {
+    cat(sprintf(paste0("\n\n*Every metabolite and distance band in one view. Open dot = mean Moran's I in %s, ",
+      "arrow head = mean in %s; the arrow is the change ΔI, printed where |ΔI| ≥ 0.1. Red = more spatial order ",
+      "with %s, blue = less. %s %s Per-%s values are in %s.2.*\n\n"),
+      REF_COND, TRT_COND, TRT_COND,
+      if (PAIRED_BANDS) "Both means use only the donors with both conditions." else "Both are group means.",
+      if (PAIRED_BANDS) "Faded arrows: the donors do not all change in the same direction." else
+        "Faded arrows: the two groups overlap (not every treated replicate lies beyond every control).",
+      if (PAIRED_BANDS) "donor" else "replicate", sec("clustering")))
+    ex <- bs %>% filter(!low) %>% mutate(dI = b - a) %>% filter(is.finite(dI)) %>%
+      slice_max(abs(dI), n = 1, with_ties = FALSE)
+    if (nrow(ex)) cat(sprintf(paste0("\n\n*Example from this run:* %s, pixels %s apart - I = %.2f in %s and %.2f in %s, ",
+      "so ΔI = %+.2f: pixels this far apart are %s alike with %s.\n\n"),
+      feat_label(ex$feature), as.character(ex$band), ex$a, REF_COND, ex$b, TRT_COND, ex$dI,
+      if (ex$dI > 0) "more" else "less", TRT_COND))
+  } else {
+    cat(sprintf(paste0("\n\n*Mean Moran's I of every metabolite in each distance band (%s). A metabolite that stays ",
+      "high into the far bands is laid out in large regions; one that falls to about 0 after the first band is ",
+      "speckle. Per-section values are in %s.2.*\n\n"),
+      if (MULTI) "mean over sections" else "one section", sec("clustering")))
+  }
+  if (any(bs$low)) cat(sprintf(paste0("\n\n† Signal in fewer than %g%% of pixels%s: Moran's I ",
+    "there describes a few scattered pixels rather than a layout, so these rows are grey.\n\n"), 100 * LOW_DET,
+    if (two) " in at least one condition" else ""))
+
+  if (two) {
+    bs <- bs %>% mutate(dI = b - a,
+      dir = ifelse(low, "low", ifelse(dI >= 0, "up", "down")),
+      agr = ifelse(agree, "yes", "no"),
+      txt = ifelse(!low & abs(dI) >= 0.1, sprintf("%+.2f", dI), ""),
+      tx  = ifelse(dI >= 0, pmax(a, b) + 0.03, pmin(a, b) - 0.03), hj = ifelse(dI >= 0, 0, 1))
+    shown <- bs$txt != ""
+    lo <- min(-0.05, bs$a, bs$b, bs$tx[shown & bs$dI < 0] - 0.2, na.rm = TRUE)
+    hi <- max(1, bs$a, bs$b, bs$tx[shown & bs$dI >= 0] + 0.2, na.rm = TRUE)
+    dir_cols <- c(up = DIV_HI, down = DIV_LO, low = MUTED)
+    dir_labs <- c(up = paste("higher with", TRT_COND), down = paste("lower with", TRT_COND),
+                  low = sprintf("signal in < %g%% of pixels", 100 * LOW_DET))
+    agr_labs <- if (PAIRED_BANDS) c(yes = "every donor changes the same way", no = "donors disagree") else
+      c(yes = "groups do not overlap", no = "groups overlap")
+    pd_ <- intersect(names(dir_cols), unique(bs$dir)); pa_ <- intersect(c("yes", "no"), unique(bs$agr))
+    p <- ggplot(bs, aes(y = lab)) +
+      geom_vline(xintercept = 0, colour = NEUTRAL, linewidth = 0.4) +
+      geom_segment(aes(x = a, xend = b, yend = lab, colour = dir, alpha = agr), linewidth = 0.9,
+                   arrow = arrow(length = unit(0.13, "cm"), type = "closed")) +
+      geom_point(aes(x = a), shape = 21, fill = "white", colour = "#8c8b84", size = 2, stroke = 0.9) +   # red/blue = direction here
+      geom_text(aes(x = tx, label = txt, hjust = hj), size = 2.9, colour = INK) +
+      scale_colour_manual(values = dir_cols[pd_], breaks = pd_, labels = unname(dir_labs[pd_]), name = NULL) +
+      scale_alpha_manual(values = c(yes = 1, no = 0.3)[pa_], breaks = pa_, labels = unname(agr_labs[pa_]), name = NULL) +
+      labs(x = sprintf("Moran's I   (open dot = %s, arrow head = %s; numbers = ΔI where |ΔI| ≥ 0.1)", REF_COND, TRT_COND),
+           y = NULL)
+  } else {
+    lo <- min(-0.05, bs$a, na.rm = TRUE); hi <- max(1, bs$a, na.rm = TRUE)
+    p <- ggplot(bs, aes(a, lab)) +
+      geom_vline(xintercept = 0, colour = NEUTRAL, linewidth = 0.4) +
+      geom_point(aes(colour = low), size = 2.4) +
+      scale_colour_manual(values = c(`FALSE` = COND_COLS[[1]], `TRUE` = MUTED), guide = "none") +
+      labs(x = "Moran's I", y = NULL)
+  }
+  p <- p + scale_x_continuous(limits = c(lo, hi), breaks = seq(-1, 1, 0.25),
+                              labels = function(x) sub("\\.?0+$", "", sprintf("%.2f", x))) +
+    theme_report(11) +
+    theme(panel.grid.major.y = element_blank(), legend.position = "bottom", panel.spacing.x = unit(10, "pt"))
+  p <- facet_groups(p, cols = "band")
+  print_sized(grouped_grob(p), min(14, 3 + 2.4 * nlevels(bs$band)),
+              min(34, 1.9 + 0.3 * nlevels(bs$lab) + 0.12 * nlevels(droplevels(bs$grp))))
+}
+```
+
+## `r sec('clustering')`.4 Maps {.tabset .tabset-dropdown}
+
+*Choose a metabolite. Signal on one colour scale for all sections (square root, no smoothing);
+the connected bright-pixel mask (the bright regions counted in `r sec('hotspot_overview')`.2);
+and the local order `z × z̄` at the primary distance - red where a pixel and its neighbours are
+alike (bright-bright or dim-dim), blue where they differ. Local order is not a significance map.*
+
+```{r spatial-structure-maps, results='asis', fig.width=12, fig.height=MAP_H, fig.retina=1}
+SS_MAPS <- if (is.null(SS)) list() else ss_map_plots(SS)
+for (f in intersect(SS_FEATS, names(SS_MAPS))) {
+  cat("\n\n### ", met_tab_label(f), "\n\n", sep = "")
+  mp <- SS_MAPS[[f]]
+  print(mp$signal + labs(title = paste(feat_label(f), "| signal")))
+  print(mp$patch)
+  print(mp$order)
+  cat("\n\n")
+}
+if (!length(SS_MAPS)) cat("\n\n_No maps in this run._\n\n")
+```
+
+## `r sec('clustering')`.5 Tables and exported results {.tabset}
+
+```{r spatial-structure-export-path, results='asis'}
+if (!is.null(SS)) {
+  cat("\n\nDerived CSVs, provenance and the settings-specific cache are saved under `", SS$settings$output_dir, "`. Input CSVs are read only.\n\n", sep = "")
+}
+ss_table <- function(d) dt_table(d, page = 10, buttons = TRUE)
+```
+
+### Treatment contrasts
+
+```{r spatial-structure-contrast-table}
+if (!is.null(SS)) ss_table(SS$contrasts)
+```
+
+### Structure metrics
+
+```{r spatial-structure-metric-table}
+if (!is.null(SS)) ss_table(SS$metrics)
+```
+
+### Biological values
+
+```{r spatial-structure-bio-table}
+if (!is.null(SS)) ss_table(SS$biological_values)
+```
+
+### Distance profiles
+
+```{r spatial-structure-profile-table}
+if (!is.null(SS)) ss_table(SS$profiles)
+```
+
+```{r spatial-structure-only, include=FALSE}
+if (isTRUE(get_opt(cfg, "sections.spatial_structure_only", FALSE))) knitr::knit_exit()
+```
+
+
+---
+
+# `r sec('hotspot_overview')`. Hotspots and bright regions {.tabset}
+
+*Where the signal is concentrated. A **hotspot** is `r HS_DESC`, so scattered bright pixels
+(speckle) do not count. Conditions are drawn separately; nothing in this section is tested.*
+
+```{r hv-data, include=FALSE}
+lu <- read_out("local_moran_univariate_summary.csv")
+hv <- NULL
+if (!is.null(mu_ps)) {
+  hv <- mu_ps %>% select(sample, x_var, I)
+  if (!is.null(lu)) hv <- left_join(hv, select(lu, sample, x_var, frac_sig_HH, frac_sig),
+                                    by = c("sample", "x_var"))
+  hv <- hv %>% mutate(met = feat_label(x_var), cond = unname(COND[sample]), grp = group_factor(x_var))
+  ord <- hv %>% group_by(met) %>% summarise(m = mean(I, na.rm = TRUE)) %>% arrange(m) %>% pull(met)
+  hv$met <- factor(hv$met, levels = ord)
+}
+# concentration / clumping / speckle per section and metabolite
+hs_metrics <- NULL
+if (!is.null(pix) && length(MET_COLS)) {
+  hs_metrics <- map_dfr(SAMPLES, function(s) {
+    g <- pix[pix$sample == s, , drop = FALSE]
+    if (!nrow(g)) return(NULL)
+    key <- lattice_key(g)$key
+    nbm <- sapply(NB8, function(o) match(key + o, key))
+    in_roi <- in_roi_of(g$annotation)
+    zones <- roi_zones(g, key)
+    map_dfr(MET_COLS, function(m) {
+      v <- g[[m]]; h <- hot_mask(v)
+      if (!any(h, na.rm = TRUE)) return(NULL)
+      hc <- comp_filter(key, open_mask(key, h, HS_W), HS_MINPX)
+      nh <- nbm[which(h), , drop = FALSE]
+      tot <- sum(v, na.rm = TRUE)
+      tibble(sample = s, x_var = m,
+             concentration = if (tot > 0) sum(v[h], na.rm = TRUE) / tot else NA_real_,
+             clumping = mean(rowMeans(matrix(h[nh], nrow(nh)), na.rm = TRUE), na.rm = TRUE),
+             floor_pct = 100 * mean(v <= min(v, na.rm = TRUE), na.rm = TRUE),
+             speckle_pct = 100 * (1 - sum(hc) / sum(h)),
+             hotspot_pct = 100 * mean(hc),
+             in_roi_pct = if (any(hc)) 100 * mean(in_roi[hc]) else NA_real_,
+             roi_area_pct = 100 * mean(in_roi),
+             zones = list(bind_rows(lapply(names(zones), function(rt) {
+               z <- factor(zones[[rt]], levels = ZONE_LEVELS)
+               tibble(roi_type = rt, zone = ZONE_LEVELS, n_hot = as.vector(table(z[hc])),
+                      n_px = as.vector(table(z)), hot_total = sum(hc), px_total = length(hc))
+             }))))
+    })
+  }) %>% mutate(met = feat_label(x_var), cond = unname(COND[sample]), grp = group_factor(x_var))
+}
+COLOUR_BY  <- if (MULTI) "cond" else "grp"
+COLOUR_MAP <- if (MULTI) COND_COLS else GROUP_COLS
+HOT_PCT <- round(100 * (1 - HS_Q))
+```
+
+## `r sec('hotspot_overview')`.1 Concentration and clumping
+
+**Concentration** = share of a section's signal held by its brightest `r HOT_PCT`% of pixels,
+`Σ signal(brightest pixels) / Σ signal(all pixels)`. An even map gives `r HOT_PCT`%; if the
+brightest `r HOT_PCT`% hold 30% of the signal, concentration is 30%, three times even.
+
+**Clumping** = for each bright pixel, the share of its 8 neighbours that are bright too,
+averaged over the bright pixels. Bright pixels scattered at random give about `r HOT_PCT`%; a
+solid patch gives close to 100% (its edge pixels keep it a little lower).
+
+| | **Clumped** | **Not clumped** |
+|---|---|---|
+| **Concentrated** | hotspots | speckle |
+| **Not concentrated** | broad gradient | even spread |
+
+*Example below: both maps have 1,000 pixels, 100 of them bright (signal 10 against 1), so
+concentration is identical - the brightest 10% hold 1,000 / 1,900 = 52.6% of the signal.
+Clumping separates them: 0% for the scattered pixels (no bright neighbour) and 86% for the block.*
+
+```{r spatial-reading-toy, fig.width=12, fig.height=5}
+print(sr_toy_plot())
+```
+
+```{r hv-conc, fig.width=11, fig.height=8}
+if (!is.null(hs_metrics) && nrow(hs_metrics)) {
+  d <- hs_metrics %>% group_by(met, grp, cond) %>%
+    summarise(concentration = 100 * mean(concentration, na.rm = TRUE), clumping = 100 * mean(clumping, na.rm = TRUE),
+              .groups = "drop")
+  even <- 100 * (1 - HS_Q)
+  xr <- range(c(d$clumping, even, 60), na.rm = TRUE); yr <- range(c(d$concentration, even, 2.5 * even), na.rm = TRUE)
+  quad <- tibble(x = c(xr[2], xr[1], xr[2], xr[1]), y = c(yr[2], yr[2], yr[1], yr[1]),
+                 hj = c(1, 0, 1, 0), vj = c(1, 1, 0, 0),
+                 lab = c("Hotspots", "Speckle", "Broad gradient", "Evenly spread"))
+  p <- ggplot(d, aes(clumping, concentration)) +
+    geom_vline(xintercept = 50, colour = NEUTRAL, linewidth = 0.4) +
+    geom_hline(yintercept = 2 * even, colour = NEUTRAL, linewidth = 0.4) +
+    geom_hline(yintercept = even, colour = NEUTRAL, linewidth = 0.4, linetype = "dashed") +
+    geom_text(data = quad, aes(x, y, label = lab, hjust = hj, vjust = vj),
+              colour = MUTED, fontface = "italic", size = 3.6, inherit.aes = FALSE)
+  if (MULTI) p <- p + geom_path(aes(group = met), colour = NEUTRAL, linewidth = 0.4,
+                                data = arrange(d, met, match(cond, COND_LEVELS)))
+  p <- p +
+    geom_point(aes(fill = .data[[COLOUR_BY]]), shape = 21, colour = "white", stroke = 0.6, size = 3) +
+    geom_text_repel(data = if (MULTI) filter(d, cond == last(COND_LEVELS)) else d,
+                    aes(label = met), size = 2.8, colour = INK2, segment.colour = NEUTRAL,
+                    max.overlaps = 50, seed = 1) +
+    scale_fill_manual(values = COLOUR_MAP, breaks = names(COLOUR_MAP), name = NULL) +
+    theme_report(12) +
+    labs(x = sprintf("Clumping: %% of a bright pixel's neighbours that are bright too (random ≈ %g%%)", even),
+         y = sprintf("Concentration: %% of all signal in the brightest %g%% of pixels", even),
+         title = "Hotspots, speckle or even spread",
+         subtitle = sprintf("Dashed = perfectly even (%g%%); lines at 2× even and 50%% clumping%s", even,
+                            if (MULTI) " | grey line joins the same metabolite across conditions" else ""))
+  print(p)
+} else cat("No pixel table - concentration and clumping need it.")
+```
+
+## `r sec('hotspot_overview')`.2 Bright regions by metabolite {.tabset .tabset-dropdown}
+
+*Choose a metabolite. Mean signal; share held by the brightest pixels; detected area (needs a
+calibrated detection threshold, otherwise "not available"); number and median size of connected
+bright regions; share of bright pixels in the largest region. A **bright region** is a group of
+touching pixels above the section's `r if (is.null(SS)) 90 else round(100 * SS$settings$patch_quantile)`th
+percentile. Dots = donors/animals (sections when IDs are unverified).*
+
+```{r spatial-structure-metrics, results='asis', fig.width=12, fig.height=9}
+for (f in SS_FEATS) {
+  cat("\n\n### ", met_tab_label(f), "\n\n", sep = "")
+  ss_print(sr_metric_plot(ss_one(f)))
+  cat("\n\n")
+}
+if (!length(SS_FEATS)) cat("\n\n_Needs the spatial-structure results of section 1._\n\n")
+```
+
+## `r sec('hotspot_overview')`.3 Hotspot strength vs extent
+
+*x = global Moran's I of each section (pipeline weights, `r KNN_K` nearest neighbours): how
+clustered. y = % of pixels in significant High-High clusters of the local Moran map (FDR 0.05):
+how much of the section the hotspots cover. Lines at the medians.`r if (MULTI) " Grey lines join the same metabolite across conditions." else ""`*
+
+```{r hv-scatter, fig.width=11, fig.height=8}
+if (!is.null(hv) && "frac_sig_HH" %in% names(hv)) {
+  d <- hv %>% group_by(met, grp, cond) %>%
+    summarise(I = mean(I, na.rm = TRUE), HH = 100 * mean(frac_sig_HH, na.rm = TRUE), .groups = "drop")
+  mx <- median(d$I, na.rm = TRUE); my <- median(d$HH, na.rm = TRUE)
+  xr <- range(d$I, na.rm = TRUE); yr <- range(d$HH, na.rm = TRUE)
+  quad <- tibble(x = c(xr[2], xr[2], xr[1], xr[1]), y = c(yr[2], yr[1], yr[2], yr[1]),
+                 hj = c(1, 1, 0, 0), vj = c(1, 0, 1, 0),
+                 lab = c("Broad regional enrichment", "Compact hotspots", "Patchy / scattered", "Diffuse"))
+  p <- ggplot(d, aes(I, HH)) +
+    geom_vline(xintercept = mx, colour = NEUTRAL, linewidth = 0.4) +
+    geom_hline(yintercept = my, colour = NEUTRAL, linewidth = 0.4) +
+    geom_text(data = quad, aes(x, y, label = lab, hjust = hj, vjust = vj),
+              colour = MUTED, fontface = "italic", size = 3.6, inherit.aes = FALSE)
+  if (MULTI) {
+    p <- p + geom_line(aes(group = met), colour = NEUTRAL, linewidth = 0.4)
+  }
+  p <- p +
+    geom_point(aes(fill = .data[[COLOUR_BY]]), shape = 21, colour = "white", stroke = 0.6, size = 3) +
+    geom_text_repel(data = if (MULTI) filter(d, cond == last(COND_LEVELS)) else d,
+                    aes(label = met), size = 2.8, colour = INK2, segment.colour = NEUTRAL,
+                    max.overlaps = 50, seed = 1) +
+    scale_fill_manual(values = COLOUR_MAP, breaks = names(COLOUR_MAP), name = NULL) +
+    theme_report(12) +
+    labs(x = "Global Moran's I (how clustered)", y = "Pixels in High-High hotspots (%)",
+         title = "Hotspot strength vs hotspot extent",
+         subtitle = paste0("Lines at the medians",
+                           if (MULTI) " | grey line joins the same metabolite across conditions" else ""))
+  print(p)
+} else cat("`local_moran_univariate_summary.csv` not found")
+```
+
+## `r sec('hotspot_overview')`.4 Hotspots relative to anatomy {.tabset}
+
+```{r hv-zones, results='asis', fig.width=11, fig.height=HM_H}
+zt <- if (!is.null(hs_metrics) && "zones" %in% names(hs_metrics))
+  hs_metrics %>% select(sample, x_var, cond, zones) %>% tidyr::unnest(zones) else NULL
+if (is.null(zt) || !nrow(zt) || !"roi_type" %in% names(zt)) {
+  cat("\n\n_Needs ROI annotation._\n\n")
+} else {
+  cat(sprintf(paste0("\n\n*Each metabolite's hotspot pixels by zone around each ROI type - inside, within %s µm of ",
+                     "its edge%s. Enrichment = (share of the hotspot pixels in the zone) / (share of the tissue ",
+                     "in the zone), on a log2 colour scale: red = more hotspot than the zone's area predicts, ×1 = no ",
+                     "preference. Example: a ring holding 5%% of the tissue and 20%% of the hotspot pixels scores ",
+                     "20 / 5 = ×4. Numbers = %% of the metabolite's hotspot pixels in the zone. A metabolite made ",
+                     "around airways is red in the ring columns, not inside. Hotspots in none of these zones may sit ",
+                     "in a niche nobody annotated.*\n\n"),
+              HS_RINGS_UM[1], if (length(HS_RINGS_UM) > 1) sprintf(", and %g-%g µm away", HS_RINGS_UM[1], HS_RINGS_UM[2]) else ""))
+  conds <- intersect(COND_LEVELS, unique(zt$cond))
+  for (cn in conds) {
+    d <- zt %>% filter(cond == cn) %>% group_by(x_var, roi_type, zone) %>%
+      summarise(n_hot = sum(n_hot), n_px = sum(n_px), hot_total = sum(hot_total), px_total = sum(px_total), .groups = "drop") %>%
+      mutate(share = n_hot / pmax(hot_total, 1), area = n_px / pmax(px_total, 1),
+             l2 = ifelse(area > 0 & hot_total > 0, log2((share + 1e-3) / (area + 1e-3)), NA_real_),
+             row = feat_label(x_var), grp = group_factor(x_var),
+             zone = factor(zone, levels = ZONE_LEVELS), roi_type = tools::toTitleCase(roi_type),
+             lab = ifelse(hot_total > 0, sprintf("%.0f", 100 * share), ""))
+    d$row <- factor(d$row, levels = rev(ord_labels(unique(d$row))))
+    p <- ggplot(d, aes(zone, row, fill = l2)) +
+      geom_tile(colour = "white", linewidth = 0.5) +
+      geom_text(aes(label = lab), size = 2.4, colour = INK) +
+      fill_div(c(-3, 3), "log2 hotspot share\n/ zone area", na.value = DIV_MID, labels = lab_ratio) +
+      theme_hm() + theme(axis.text.x = element_text(angle = 0, hjust = 0.5, size = 8)) +
+      labs(title = paste("Hotspots relative to anatomy |", cn),
+           subtitle = "Numbers = % of the metabolite's hotspot pixels in the zone (zones of different ROI types can overlap)")
+    p <- p + facet_grid(as.formula(paste(if (GROUPED) "grp" else ".", "~ roi_type")), scales = "free_y", space = "free_y",
+                        switch = "y", labeller = labeller(grp = label_wrap_gen(14))) +
+      theme(strip.placement = "outside", strip.text.y.left = element_text(angle = 0, hjust = 0.5, face = "bold", size = 9),
+            strip.background.y = element_rect(fill = NEUTRAL, colour = NA), panel.spacing = unit(4, "pt"))
+    cat(sprintf("\n\n### %s\n\n", cn))
+    print_grouped(p)
+    cat("\n\n")
+  }
+}
+```
+
+## `r sec('hotspot_overview')`.5 Hotspot enrichment by distance from ROIs {.tabset .tabset-dropdown}
+
+*Choose a metabolite. The enrichment of `r sec('hotspot_overview')`.4 against distance from each
+ROI type, from inside the ROI outwards; `further` = beyond the last ring. Thin lines = sections,
+thick line = condition (its sections pooled). Above ×1 = more hotspot pixels than the zone's
+area predicts.*
+
+```{r hv-zone-profile, results='asis', fig.width=11, fig.height=4.6}
+zp <- if (!is.null(hs_metrics) && "zones" %in% names(hs_metrics))
+  hs_metrics %>% select(sample, x_var, cond, zones) %>% tidyr::unnest(zones) else NULL
+if (is.null(zp) || !nrow(zp) || !"roi_type" %in% names(zp)) {
+  cat("\n\n_Needs ROI annotation._\n\n")
+} else {
+  far <- zp %>% group_by(sample, x_var, cond, roi_type) %>%
+    summarise(n_hot = first(hot_total) - sum(n_hot), n_px = first(px_total) - sum(n_px),
+              hot_total = first(hot_total), px_total = first(px_total), .groups = "drop") %>%
+    mutate(zone = "further")
+  zp <- bind_rows(zp, far) %>% filter(hot_total > 0) %>%
+    mutate(zone = factor(zone, levels = c(ZONE_LEVELS, "further")), roi_lab = tools::toTitleCase(roi_type),
+           cond = factor(cond, levels = COND_LEVELS))
+  enr <- function(n_hot, hot_total, n_px, px_total)
+    log2((n_hot / pmax(hot_total, 1) + 1e-3) / (n_px / pmax(px_total, 1) + 1e-3))
+  for (m in intersect(MET_SORTED, unique(zp$x_var))) {
+    d <- zp %>% filter(x_var == m) %>% mutate(l2 = enr(n_hot, hot_total, n_px, px_total))
+    pool <- d %>% group_by(cond, roi_lab, zone) %>%
+      summarise(n_hot = sum(n_hot), n_px = sum(n_px), hot_total = sum(hot_total), px_total = sum(px_total),
+                .groups = "drop") %>%
+      mutate(l2 = enr(n_hot, hot_total, n_px, px_total))
+    cat("\n\n### ", met_tab_label(m), "\n\n", sep = "")
+    p <- ggplot(d, aes(zone, l2, colour = cond)) +
+      geom_hline(yintercept = 0, colour = MUTED, linewidth = 0.5) +
+      geom_line(aes(group = sample), alpha = 0.45, linewidth = 0.5) +
+      geom_point(alpha = 0.55, size = 1.3) +
+      geom_line(data = pool, aes(group = cond), linewidth = 1.2) +
+      geom_point(data = pool, size = 2.4) +
+      facet_wrap(~roi_lab, nrow = 1) +
+      scale_colour_manual(values = COND_COLS, name = NULL) +
+      scale_y_continuous(labels = lab_ratio2) + theme_report(11) +
+      labs(x = "Zone, from inside the ROI outwards", y = "hotspot share / zone area",
+           title = paste(feat_label(m), "| hotspot enrichment by distance from each ROI type"),
+           subtitle = "Thin lines = sections, thick line = condition (pooled) | ×1 = no preference")
+    print(p)
+    cat("\n\n")
+  }
+}
+```
+
+## `r sec('hotspot_overview')`.6 Hotspot brightness vs whole section {.tabset}
+
+*Mean signal in the metabolite's hotspot divided by the mean of its section,
+`mean(signal in hotspot) / mean(signal in section)`. Example: a hotspot averaging 300 in a
+section averaging 100 scores ×3. A metabolite whose bright pixels are only specks has no hotspot
+and no point. Points = sections (shape = donor), bar = geometric mean.*
+
+```{r hot-ratio, results='asis', fig.width=10, fig.height=RATIO_H}
+hot_ratio <- NULL
+if (!is.null(pix) && length(MET_COLS)) {
+  hot_ratio <- map_dfr(SAMPLES, function(s) {
+    g <- pix[pix$sample == s, , drop = FALSE]; key <- lattice_key(g)$key
+    tibble(sample = s, met = MET_COLS, value = vapply(MET_COLS, function(m) {
+      v <- g[[m]]; h <- hot_clean(v, key); mu <- mean(v, na.rm = TRUE)
+      if (!any(h, na.rm = TRUE) || !is.finite(mu) || mu <= 0) NA_real_ else mean(v[h], na.rm = TRUE) / mu
+    }, numeric(1)))
+  }) %>% mutate(patient = unname(PATIENT[sample]), cond = factor(unname(COND[sample]), levels = COND_LEVELS))
+}
+if (is.null(hot_ratio)) {
+  cat("No pixel table.\n\n")
+} else {
+  cat("\n\n### Per section\n\n")
+  print_grouped(ratio_plot(hot_ratio, "hotspot mean / section mean", "Hotspot brightness relative to the section",
+                           subtitle = "×1 = no hotspot structure | points = sections, bar = geometric mean",
+                           show_up = FALSE, facet_cond = length(COND_LEVELS) > 1))
+  cat("\n\n")
+  if (!is.na(TRT_COND)) {
+    cat(sprintf("\n\n### %s / %s\n\n", TRT_COND, REF_COND))
+    if (is.null(PAIRS)) pairs_note() else {
+      w <- select(hot_ratio, sample, met, value)
+      con <- PAIRS %>% inner_join(w, by = c("ref" = "sample")) %>% rename(v_ref = value) %>%
+        inner_join(w, by = c("trt" = "sample", "met" = "met")) %>%
+        transmute(met, patient, value = value / v_ref)
+      print_grouped(ratio_plot(con, sprintf("%s / %s, hotspot-to-section ratio", TRT_COND, REF_COND),
+                               sprintf("Change in hotspot brightness, %s / %s", TRT_COND, REF_COND),
+                               subtitle = "Points = donors | bar = geometric mean | right: donors above ×1"))
+    }
+    cat("\n\n")
+  }
+}
+```
+
+## `r sec('hotspot_overview')`.7 Table
+
+```{r hv-table}
+if (!is.null(hv)) {
+  tb <- hv %>% transmute(sample, condition = cond, x_var = as.character(x_var), metabolite = as.character(met),
+                   group = as.character(grp), moran_I = round(I, 3),
+                   high_high_pct = if ("frac_sig_HH" %in% names(hv)) round(100 * frac_sig_HH, 1) else NA,
+                   any_cluster_pct = if ("frac_sig" %in% names(hv)) round(100 * frac_sig, 1) else NA)
+  if (!is.null(hs_metrics)) tb <- left_join(tb, hs_metrics %>% transmute(sample, x_var,
+                   concentration_pct = round(100 * concentration, 1), clumping_pct = round(100 * clumping, 1),
+                   floor_pct = round(floor_pct, 1), speckle_pct = round(speckle_pct, 1),
+                   hotspot_area_pct = round(hotspot_pct, 2), hotspot_in_any_roi_pct = round(in_roi_pct, 1),
+                   roi_area_pct = round(roi_area_pct, 1)), by = c("sample", "x_var"))
+  zz <- if (!is.null(hs_metrics) && "zones" %in% names(hs_metrics))
+    tidyr::unnest(select(hs_metrics, sample, x_var, zones), zones) else NULL
+  if (!is.null(zz) && nrow(zz) && "roi_type" %in% names(zz)) {   # no ROI types -> no zone columns
+    zw <- zz %>%
+      transmute(sample, x_var, col = paste0("hot_pct_", roi_type, "_", gsub("[^A-Za-z0-9]+", "_", zone)),
+                v = round(100 * n_hot / pmax(hot_total, 1), 1)) %>%
+      tidyr::pivot_wider(names_from = col, values_from = v)
+    tb <- left_join(tb, zw, by = c("sample", "x_var"))
+  }
+  tb %>% select(-x_var) %>% arrange(sample, desc(moran_I)) %>% dt_table(page = 20)
+}
+```
+
+---
+
+# `r sec('treatment')`. `r SEC3_TITLE` {.tabset}
+
+```{r treat-intro, results='asis', eval=SHOW_TISSUE_AVG}
+cat(sprintf(paste0("\n\n## %s Tissue-averaged signal\n\n*Mean signal over the whole section, %s divided ",
+                   "by %s for each patient. Right of x1 = higher after treatment; the column at the right ",
+                   "counts patients going up.*\n\n"),
+            sub3("tissue"), if (is.na(TRT_COND)) "treated" else TRT_COND, REF_COND))
+```
+
+```{r treat-ratio, results='asis', fig.width=10, fig.height=RATIO_H, eval=SHOW_TISSUE_AVG}
+sec_mean <- if (!is.null(pix) && length(MET_COLS)) pix %>% group_by(sample) %>%
+  summarise(across(all_of(MET_COLS), ~ mean(.x, na.rm = TRUE)), .groups = "drop") else NULL
+if (is.null(PAIRS) || is.null(sec_mean)) {
+  pairs_note()
+} else {
+  long <- sec_mean %>% pivot_longer(-sample, names_to = "met", values_to = "v")
+  con <- PAIRS %>% inner_join(long, by = c("ref" = "sample")) %>% rename(v_ref = v) %>%
+    inner_join(long, by = c("trt" = "sample", "met" = "met")) %>%
+    transmute(met, patient, value = v / v_ref)
+  print_grouped(ratio_plot(con, sprintf("%s / %s, tissue-averaged signal", TRT_COND, REF_COND),
+                           "Treatment effect on tissue-averaged signal",
+                           subtitle = "Points = patients | bar = geometric mean | right: patients above x1"))
+}
+```
+
+## `r sub3('model')` By compartment (biological replicates)
+
+*One value per donor/animal: section means are averaged within each donor/animal and
+condition, then compared (paired donors: mean of the within-donor log2 changes; unpaired
+animals: group difference). The launcher computes this automatically
+(`corrmsi.biological_summary`) into the run's `analysis/biological/` folder. The second
+plot is the change of each ROI type's ratio to the outside-ROI pixels.
+`r if (P_VALUES) "Lines are 95% t-intervals; p and Benjamini-Hochberg q are in the table below." else "p_values is false in the report YAML, so the points are descriptive."`*
+
+```{r biological-load, include=FALSE}
+bio <- read_out(file.path("biological", "biological_contrasts.csv"))
+if (is.null(bio)) bio <- read_out("biological_contrasts.csv")
+```
+
+```{r biological-plot, results='asis', fig.width=12, fig.height=RATIO_H}
+if (is.null(bio)) {
+  cat("_No donor/animal-level contrasts for this run (needs two conditions and design.sample_metadata)._\n\n")
+} else {
+  for (ct in intersect(c("treatment", "treatment_x_compartment"), unique(bio$contrast))) {
+    d <- bio %>% filter(contrast == ct, is.finite(log2_effect)) %>%
+      mutate(lab = feat_label(feature), grp = group_factor(feature),
+             compartment = factor(compartment, levels = unique(c("tissue", ROI_TYPES, OUTSIDE_COMPARTMENT, unique(compartment)))),
+             dir = ifelse(log2_effect > 0, "up", "down"))
+    if (!nrow(d)) next
+    d$lab <- factor(d$lab, levels = rev(ord_labels(unique(d$lab))))
+    has_ci <- any(is.finite(d$ci_low_log2))
+    # The axis covers every point estimate and at least x1/4 to x4. With two or three
+    # donors/animals per group a few intervals are tens of log2 units wide: they are cut at the
+    # panel edge and end in an arrow, instead of squeezing every point into the middle.
+    L <- max(2, 1.15 * max(abs(d$log2_effect)))
+    d <- d %>% mutate(lo = pmax(ci_low_log2, -L), hi = pmin(ci_high_log2, L))
+    cut <- bind_rows(d %>% filter(ci_low_log2 < -L) %>% mutate(x0 = -0.85 * L, x1 = -L),
+                     d %>% filter(ci_high_log2 > L) %>% mutate(x0 = 0.85 * L, x1 = L))
+    # at most five ticks, kept off the panel edges so neighbouring panels' labels do not touch
+    step <- c(1, 2, 4, 8, 16, 32)
+    step <- step[which(2 * floor(0.85 * L / step) + 1 <= 5)[1]]
+    if (is.na(step)) step <- 2^ceiling(log2(L / 2))
+    br <- step * seq(-floor(0.85 * L / step), floor(0.85 * L / step))
+    p <- ggplot(d, aes(log2_effect, lab)) +
+      geom_vline(xintercept = 0, colour = MUTED, linewidth = 0.5)
+    if (has_ci) p <- p + geom_linerange(aes(xmin = lo, xmax = hi), colour = NEUTRAL,
+                                        linewidth = 1.2, na.rm = TRUE)
+    if (nrow(cut)) p <- p + geom_segment(data = cut, aes(x = x0, xend = x1, yend = lab), colour = NEUTRAL,
+                                         linewidth = 1.2, arrow = arrow(length = unit(6, "pt"), type = "closed"))
+    p <- p + geom_point(aes(colour = dir), size = 2.4) +
+      scale_colour_manual(values = c(up = DIV_HI, down = DIV_LO), guide = "none") +
+      scale_x_continuous(limits = c(-L, L), breaks = br, labels = lab_ratio(br),
+                         expand = expansion(mult = 0.03)) +
+      theme_report(11) +
+      theme(axis.title.y = element_blank(), panel.grid.major.y = element_blank()) +
+      labs(x = if (ct == "treatment") sprintf("%s / %s per donor/animal", d$treatment[1], d$reference[1]) else
+                 sprintf("(ROI / outside ROIs): %s / %s", d$treatment[1], d$reference[1]),
+           title = if (ct == "treatment") "Treatment effect by compartment" else "Change in each ROI's enrichment with treatment",
+           subtitle = paste0(d$method[1], if (!has_ci) " | descriptive: no intervals for this run" else
+                               if (nrow(cut)) " | arrow: the interval continues past the edge of the axis" else ""))
+    print_grouped(facet_groups(p, "compartment"))
+    cat("\n\n")
+  }
+}
+```
+
+```{r biological-table}
+if (!is.null(bio)) dt_table(bio)
+```
+
+## `r sub3('ratios')` Metabolite ratios {.tabset}
+
+```{r ratios, results='asis', fig.width=13, fig.height=6}
+RT <- as.integer(get_opt(cfg, "tiles.size", 3))
+# Per-unit display only (descriptive). The ROI mixed model that used to define these was
+# removed on 24 Nov 2026; donor/animal contrasts are in the section above.
+MM_UNITS <- if (STATS_LEVEL == "patient") UNITS else UNITS_ROI
+MM_DESC  <- if (STATS_LEVEL == "patient") UNIT_DESC else
+  sprintf("ROI polygons plus outside-ROI blocks of %d×%d pixels", PB, PB)
+mm <- NULL
+if (!length(RATIO_DEFS)) {
+  cat("\n\nNo ratios listed under `ratios:` in the report YAML (pairs must both be metabolites in this run).\n\n")
+} else for (i in seq_along(RATIO_DEFS)) {
+  r <- RATIO_DEFS[[i]]; rn <- RATIO_NAMES[i]
+  ea <- unit_eps(pix[[r[1]]]); eb <- unit_eps(pix[[r[2]]])
+  mp <- bind_rows(lapply(SAMPLES, function(s) {
+    g <- pix[pix$sample == s, ]; lk <- lattice_key(g)
+    tx <- floor(lk$ix / RT); ty <- floor(lk$iy / RT); tid <- paste(tx, ty)
+    a <- tapply(g[[r[1]]], tid, mean); b <- tapply(g[[r[2]]], tid, mean)
+    xy <- do.call(rbind, strsplit(names(a), " "))
+    tibble(sample = s, x = (as.numeric(xy[, 1]) + 0.5) * RT, y = (as.numeric(xy[, 2]) + 0.5) * RT,
+           v = log2((as.numeric(a) + ea) / (as.numeric(b[names(a)]) + eb)))
+  }))
+  am <- quantile(abs(mp$v), 0.98, na.rm = TRUE); if (!is.finite(am) || am == 0) am <- 1
+  cat(sprintf("\n\n### %s\n\n", feat_label(rn)))
+  cat(sprintf(paste0("\n\n*log2 ( %s / %s ) on %d×%d-pixel tiles. Red = relatively more %s, blue = more %s.*\n\n"),
+              feat_label(r[1]), feat_label(r[2]), RT, RT, feat_label(r[1]), feat_label(r[2])))
+  panels <- lapply(SAMPLES, function(s) ggplot(filter(mp, sample == s), aes(x, y, fill = v)) +
+                     geom_tile(width = RT, height = RT) + fill_div(c(-am, am), "log2 ratio") +
+                     scale_y_reverse() + coord_fixed() + theme_void(base_size = 10) +
+                     theme(plot.title = element_text(size = 10, face = "bold", hjust = 0.5)) + labs(title = s))
+  print(wrap_plots(panels, ncol = if (MULTI) 3 else 1) + plot_layout(guides = "collect") +
+          plot_annotation(title = paste(feat_label(rn), "| log2 ratio map"),
+                          theme = theme(plot.title = element_text(face = "bold", colour = INK))))
+  cat("\n\n")
+  if (!is.null(MM_UNITS)) {
+    du <- MM_UNITS %>% mutate(v = unit_feature(MM_UNITS, rn),
+                              comp = factor(comp, levels = c(ROI_TYPES, OUTSIDE_COMPARTMENT)),
+                              cond = factor(cond, levels = COND_LEVELS)) %>% filter(is.finite(v))
+    ccols <- c(ROI_COLS[ROI_TYPES], setNames(NEUTRAL, OUTSIDE_COMPARTMENT))
+    p2 <- ggplot(du, aes(v, comp)) +
+      geom_vline(xintercept = 0, colour = MUTED, linewidth = 0.5) +
+      geom_jitter(aes(colour = comp, shape = patient), height = 0.2, width = 0, size = 1.7, alpha = 0.7) +
+      stat_summary(fun = median, geom = "point", shape = 124, size = 8, colour = INK) +
+      scale_colour_manual(values = ccols, guide = "none") + scale_shape_manual(values = PAT_SHAPES, name = NULL, guide = if (length(PAT_LEVELS) > 1) "legend" else "none") +
+      x_ratio(du$v) + theme_report(11) + theme(axis.title.y = element_blank()) +
+      labs(x = sprintf("%s per unit (bar = median)", feat_label(rn)),
+           title = paste(feat_label(rn), "by compartment"), subtitle = paste("Units:", MM_DESC))
+    if (length(COND_LEVELS) > 1) p2 <- p2 + facet_wrap(~cond)
+    print(p2)
+    cat("\n\n")
+    if (!is.null(mm) && any(mm$feature == rn)) {
+      print(knitr::kable(mm %>% filter(feature == rn) %>%
+        transmute(compartment = comp, estimate = contrast, fold = signif(2^est, 3),
+                  `95% CI` = sprintf("%.2f - %.2f", 2^lo, 2^hi), p = signif(p, 3), q = signif(q, 3)),
+        format = "html", table.attr = "class='table table-condensed'"))
+    }
+  }
+  cat("\n\n")
+}
+```
+
+```{r roc, results='asis', fig.width=11, fig.height=RATIO_H, eval=SHOW_ROC}
+cat(sprintf("\n\n## %s Exploratory ROC\n\n", sub3("roc")))
+ROC_COMP <- get_opt(cfg, "roc.compartment", if (length(ROI_TYPES)) ROI_TYPES[1] else NA)
+roc_res <- NULL
+if (is.na(TRT_COND) || is.null(UNITS_ROI) || !isTRUE(ROC_COMP %in% ROI_TYPES)) {
+  cat("\n\n_Needs two conditions and the ROI type named under `roc.compartment`._\n\n")
+} else {
+  u   <- UNITS_ROI %>% filter(cond %in% c(REF_COND, TRT_COND))
+  roi <- u %>% filter(comp == ROC_COMP)
+  par <- u %>% filter(comp == OUTSIDE_COMPARTMENT) %>% group_by(sample) %>%
+    summarise(across(all_of(MET_COLS), ~ weighted.mean(.x, n_px, na.rm = TRUE)), .groups = "drop")
+  pm  <- par[match(roi$sample, par$sample), ]
+  yv  <- roi$cond == TRT_COND
+  if (sum(yv) < 1 || sum(!yv) < 1) {
+    cat(sprintf("\n\n_No %s ROIs in one of the conditions._\n\n", ROC_COMP))
+  } else {
+    feats <- c(MET_SORTED, RATIO_NAMES)
+    X <- vapply(feats, function(f) unit_feature(roi, f) - unit_feature(pm, f), numeric(nrow(roi)))
+    if (is.null(dim(X))) X <- matrix(X, nrow = 1, dimnames = list(NULL, feats))
+    auc <- function(x, y) {
+      ok <- is.finite(x); x <- x[ok]; y <- y[ok]; n1 <- sum(y); n0 <- sum(!y)
+      if (!n1 || !n0) return(NA_real_)
+      (sum(rank(x)[y]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+    }
+    pats <- unique(roi$patient)
+    lopo <- do.call(cbind, lapply(pats, function(pp) {
+      keep <- roi$patient != pp
+      vapply(feats, function(f) auc(X[keep, f], yv[keep]), numeric(1))
+    }))
+    rng <- function(v, f) { v <- v[is.finite(v)]; if (length(v)) f(v) else NA_real_ }
+    roc_res <- tibble(feature = feats, auc = vapply(feats, function(f) auc(X[, f], yv), numeric(1)),
+                      lo = apply(lopo, 1, rng, f = min), hi = apply(lopo, 1, rng, f = max))
+    cnt <- roi %>% count(patient, cond) %>% tidyr::pivot_wider(names_from = cond, values_from = n, values_fill = 0)
+    cat(sprintf(paste0(
+      "\n\n*How well a single %s ROI separates %s from %s. Each ROI is first divided by its own ",
+      "section's outside-ROI reference (which may not be validated parenchyma); this ratio does not prove cancellation of matrix or batch effects. AUC = probability that a random ",
+      "%s ROI scores higher than a random %s ROI (0.5 = no separation; below 0.5 = lower in %s). ",
+      "Features and score directions are explored in these same data: this is an apparent AUC, ",
+      "not held-out validation. The grey bar ",
+      "is the range of AUCs when each patient in turn is left out: a wide bar means one donor drives ",
+      "the result. Exploratory only - %d %s ROIs in %d patients.*\n\n"),
+      ROC_COMP, TRT_COND, REF_COND, TRT_COND, REF_COND, TRT_COND, nrow(roi), ROC_COMP, length(pats)))
+    print(knitr::kable(cnt, format = "html", table.attr = "class='table table-condensed'",
+                       caption = sprintf("%s ROIs per patient", tools::toTitleCase(ROC_COMP))))
+    d <- roc_res %>% mutate(lab = feat_label(feature), grp = group_factor(feature),
+                            dir = ifelse(auc >= 0.5, "higher", "lower"))
+    d$lab <- factor(d$lab, levels = rev(unique(feat_label(feats))))
+    p <- ggplot(d, aes(auc, lab)) +
+      geom_vline(xintercept = 0.5, colour = MUTED, linewidth = 0.5) +
+      geom_linerange(aes(xmin = lo, xmax = hi), colour = NEUTRAL, linewidth = 1.3) +
+      geom_point(aes(colour = dir), size = 2.6) +
+      scale_colour_manual(values = c(higher = DIV_HI, lower = DIV_LO), name = NULL,
+                          labels = c(higher = paste("higher in", TRT_COND), lower = paste("lower in", TRT_COND))) +
+      scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.25)) + theme_report(11) +
+      theme(axis.title.y = element_blank(), panel.grid.major.y = element_blank()) +
+      labs(x = "AUC (grey = range when leaving one patient out)",
+           title = sprintf("Separating %s from %s %s ROIs", TRT_COND, REF_COND, ROC_COMP))
+    print_grouped(facet_groups(p))
+    cat("\n\n")
+    top <- roc_res %>% filter(is.finite(auc)) %>% arrange(desc(abs(auc - 0.5))) %>% slice_head(n = 4) %>% pull(feature)
+    curves <- bind_rows(lapply(top, function(f) {
+      x <- X[, f]; ok <- is.finite(x); x <- x[ok]; y <- yv[ok]
+      if (median(x[y]) < median(x[!y])) x <- -x          # draw every curve above the diagonal
+      o <- order(-x); tibble(feature = feat_label(f),
+                             fpr = c(0, cumsum(!y[o]) / sum(!y)), tpr = c(0, cumsum(y[o]) / sum(y)))
+    }))
+    if (nrow(curves)) {
+      print(ggplot(curves, aes(fpr, tpr, colour = feature)) +
+              geom_abline(slope = 1, intercept = 0, colour = NEUTRAL, linetype = "dashed") +
+              geom_step(linewidth = 0.9) + scale_colour_manual(values = cat_cols(unique(curves$feature)), name = NULL) +
+              coord_equal() + theme_report(11) +
+              labs(x = "1 - specificity", y = "sensitivity", title = "ROC curves - four most separating features",
+                   subtitle = "Features lower in the treated condition are drawn mirrored, so all curves sit above the diagonal"))
+    }
+  }
+}
+```
+
+---
+
+# `r sec('regions')`. Signal by anatomical region {.tabset}
+
+```{r region-data, include=FALSE}
+DIL <- as.numeric(get_opt(cfg, "regions.dilate_px", 1))
+reg <- NULL
+if (!is.null(pix) && length(ROI_TYPES) && length(MET_COLS)) {
+  reg <- map_dfr(SAMPLES, function(s) {
+    g <- pix[pix$sample == s, ]; lk <- lattice_key(g)
+    rg <- ifelse(in_roi_of(g$annotation), roi_group_of(g$annotation), NA)
+    masks <- lapply(setNames(ROI_TYPES, ROI_TYPES), function(t) grow(lk$key, !is.na(rg) & rg == t, DIL))
+    paren <- !Reduce(`|`, masks)
+    if (sum(paren) < 10) return(NULL)
+    base <- colMeans(g[paren, MET_COLS, drop = FALSE], na.rm = TRUE)
+    map_dfr(ROI_TYPES, function(t) if (sum(masks[[t]]) < 3) NULL else
+      tibble(sample = s, roi = t, met = MET_COLS, n_px = sum(masks[[t]]),
+             value = colMeans(g[masks[[t]], MET_COLS, drop = FALSE], na.rm = TRUE) / base))
+  })
+  reg <- if (nrow(reg)) mutate(reg, patient = unname(PATIENT[sample]),
+                               cond = factor(unname(COND[sample]), levels = COND_LEVELS)) else NULL
+}
+```
+
+## `r sec('regions')`.1 Per section
+
+*Mean signal inside each ROI type (grown by `r DIL` pixel = `r DIL * PX_UM` µm, to catch the
+wall around it) divided by the mean over the **outside-ROI** - every pixel outside all grown
+ROIs. Right of x1 = enriched in that region.`r if (MULTI) " Bars = mean over sections (log scale); points = sections." else ""`*
+
+```{r region-plot, fig.width=10, fig.height=REG_H}
+if (is.null(reg)) {
+  cat("No ROI annotation in this run.")
+} else {
+  d <- reg %>% filter(is.finite(value), value > 0) %>%
+    mutate(l2 = log2(value), lab = feat_label(met), grp = group_factor(met),
+           roi = factor(roi, levels = ROI_TYPES))
+  s <- d %>% group_by(met, lab, grp, roi, cond) %>% summarise(m = mean(l2), .groups = "drop")
+  lv <- rev(ord_labels(unique(d$lab)))
+  d$lab <- factor(d$lab, levels = lv); s$lab <- factor(s$lab, levels = lv)
+  dodge <- position_dodge(width = 0.8, orientation = "y")
+  p <- ggplot(s, aes(m, lab, fill = roi)) +
+    geom_vline(xintercept = 0, colour = MUTED, linewidth = 0.5) +
+    geom_col(position = dodge, width = 0.75, orientation = "y") +
+    scale_fill_manual(values = ROI_COLS, name = NULL,
+                      labels = function(x) paste0(tools::toTitleCase(x), " (±", DIL, " px)")) +
+    x_ratio(c(s$m, d$l2)) + theme_report(11) +
+    theme(axis.title.y = element_blank(), panel.grid.major.y = element_blank(), legend.position = "bottom") +
+    labs(x = "mean signal vs outside-ROI", title = "Signal by anatomical region")
+  if (MULTI) p <- p +
+    geom_point(data = d, aes(l2, lab, group = roi, shape = patient), position = dodge,
+               size = 1.3, colour = INK, alpha = 0.7, inherit.aes = FALSE) +
+    scale_shape_manual(values = PAT_SHAPES, name = NULL)
+  print_grouped(facet_groups(p, if (length(COND_LEVELS) > 1) "cond" else NULL))
+}
+```
+
+```{r region-contrast, results='asis', fig.width=9, fig.height=RATIO_H}
+if (!is.null(reg) && TWO_COND) {
+  cat(sprintf("\n\n## %d.2 %s vs %s {.tabset}\n\n", sec("regions"), TRT_COND, REF_COND))
+  cat(sprintf(paste0("\n\n*Region enrichment = mean signal in the ROI type (±%d px) / mean outside the ROIs, per ",
+                     "section. Tiles: geometric mean per condition. Middle: change, %s / %s%s. Each section is ",
+                     "normalised to its own outside-ROI first, so slide and run differences cancel. Example: ×2 ",
+                     "in %s and ×3 in %s is a change of ×1.5.*\n\n"),
+              DIL, TRT_COND, REF_COND,
+              if (!is.null(PAIRS)) " for each donor (small symbols) and their mean (dot)" else " of the group means",
+              REF_COND, TRT_COND))
+  lr <- reg %>% filter(is.finite(value), value > 0) %>% mutate(l2 = log2(value))
+  for (rt_ in ROI_TYPES) {
+    d <- filter(lr, roi == rt_)
+    if (!nrow(d)) next
+    m <- d %>% group_by(met, cond) %>% summarise(v = mean(l2), .groups = "drop") %>%
+      pivot_wider(names_from = cond, values_from = v)
+    if (!all(c(REF_COND, TRT_COND) %in% names(m))) next
+    w <- tibble(x_var = m$met, rA = m[[REF_COND]], rB = m[[TRT_COND]])
+    pts <- NULL
+    if (!is.null(PAIRS)) {
+      v <- select(d, sample, met, l2)
+      pts <- PAIRS %>% inner_join(v, by = c("ref" = "sample")) %>% rename(l_ref = l2) %>%
+        inner_join(v, by = c("trt" = "sample", "met" = "met")) %>%
+        transmute(x_var = met, patient, d = l2 - l_ref)
+      if (nrow(pts)) w <- left_join(w, pts %>% group_by(x_var) %>% summarise(dr = mean(d), .groups = "drop"), by = "x_var")
+    }
+    out <- delta_columns(w, REF_COND, TRT_COND, sprintf("%s /\noutside-ROI", tools::toTitleCase(rt_)), pts = pts,
+                         ratio = TRUE, delta_title = sprintf("%s / %s", TRT_COND, REF_COND))
+    cat(sprintf("\n\n### %s\n\n", tools::toTitleCase(rt_)))
+    if (!is.null(out)) print(out$plot)
+    cat("\n\n")
+  }
+}
+```
+
+```{r roi-corr-data, include=FALSE}
+AC_MEASURES <- unlist(get_opt(cfg, "anatomical_corr.measures", list("spearman", "pearson", "moran")))
+AC_LAB <- c(spearman = "Spearman ρ", pearson = "Pearson r", moran = "Bivariate Moran's I")
+AC_SYM <- c(spearman = "ρ", pearson = "r", moran = "I")
+# metabolite x ROI values per condition: pooled pixel sets when the pipeline wrote them
+# (Spearman / Pearson), otherwise the mean over the condition's sections (always for Moran)
+ac_load <- function(meas) {
+  if (meas %in% c("spearman", "pearson")) {
+    sr <- stat_table(meas, "roi")
+    if (is.null(sr)) return(NULL)
+    sr <- distinct(sr, sample_set, x_var, y_var, .keep_all = TRUE)
+    lab_map <- setNames(set_label(unique(sr$sample_set)), unique(sr$sample_set))
+    sr$set <- unname(lab_map[sr$sample_set]); sr$val <- sr$stat
+    sr$q <- if ("q_p" %in% names(sr)) coalesce(sr$q_p, sr$p) else sr$p
+    key <- "sample_set"
+  } else {
+    sr <- read_out("moran_bivariate_desi_vs_roi_per_sample.csv")
+    if (is.null(sr)) return(NULL)
+    qc <- intersect(c("q_p_sim", "q_p_norm", "p_sim", "p_norm"), names(sr))
+    qc <- qc[vapply(qc, function(c) any(!is.na(sr[[c]])), logical(1))][1]
+    sr$val <- sr$I; sr$q <- if (!is.na(qc)) sr[[qc]] else NA_real_; sr$set <- sr$sample
+    key <- "sample"
+  }
+  map_dfr(COND_LEVELS, function(cn) {
+    pooled <- filter(sr, set == paste0(cn, " (pooled)"))
+    if (nrow(pooled)) return(transmute(pooled, x_var, y_var, cond = cn, rho = val, q))
+    ss <- names(COND)[COND == cn]
+    sr %>% filter(.data[[key]] %in% ss) %>% group_by(x_var, y_var) %>%
+      summarise(rho = mean(val, na.rm = TRUE), q = if (length(ss) == 1) first(q) else NA_real_,
+                .groups = "drop") %>% mutate(cond = cn)
+  })
+}
+e_plot <- function(dd, meas) {
+  conds <- intersect(COND_LEVELS, unique(dd$cond))
+  A <- conds[1]; B <- if (length(conds) >= 2) conds[2] else NA_character_
+  w <- dd %>% filter(cond %in% c(A, B)) %>% select(x_var, cond, rho, q) %>%
+    pivot_wider(names_from = cond, values_from = c(rho, q), names_sep = "__")
+  w$rA <- w[[paste0("rho__", A)]]; w$qA <- w[[paste0("q__", A)]]
+  if (!is.na(B)) { w$rB <- w[[paste0("rho__", B)]]; w$qB <- w[[paste0("q__", B)]] }
+  w <- select(w, any_of(c("x_var", "rA", "qA", "rB", "qB")))
+  delta_columns(w, A, B, AC_LAB[[meas]], AC_SYM[[meas]]) %||% list(plot = NULL, w = tibble(lab = character(), dr = numeric()), B = B)
+}
+ROI_VARIANTS <- Filter(function(pt) pt$key == "roi", PARTNERS)
+```
+
+```{r roi-corr, results='asis', fig.width=8, fig.height=RATIO_H, eval=SHOW_AC}
+cat(sprintf("\n\n---\n\n# %d. Correlation with anatomical features {.tabset}\n\n", sec("anatomical_corr")))
+cat(paste0(
+  "*Each metabolite against each anatomical feature, per condition, for every measure listed under ",
+  "`anatomical_corr.measures` in the report YAML (here: ", paste(AC_LAB[AC_MEASURES], collapse = ", "), "). ",
+  "Spearman and Pearson are computed across ", UNIT_DESC, " (`stats.level: ", STATS_LEVEL, "`)",
+  if (MULTI) ", pooled over each condition's sections" else "", "; bivariate Moran's I is always pixel-level, ",
+  if (MULTI) "averaged over the condition's sections" else "for the section", ". ",
+  if (length(COND_LEVELS) >= 2) paste0("The middle column is the change, ", COND_LEVELS[2], " − ", COND_LEVELS[1],
+    "; the two largest changes are highlighted. The change is descriptive - there is no test for it. ")
+  else "With one condition only the value is shown. ",
+  "Metabolites are grouped by ", GROUP_BY, " and ordered by the ", COND_LEVELS[1], " value within each group.*\n\n"))
+n_units <- if (STATS_LEVEL == "patient") sprintf(" - about %d values per condition",
+  round(length(SAMPLES) / max(1, length(COND_LEVELS)) * (length(ROI_TYPES) + 1))) else ""
+cat(paste0("\n\n**Why the measures can disagree.** Pearson `r = cov(x, y) / (SD(x) × SD(y))` uses the values, ",
+  "so a few bright units weigh most; Spearman ρ is the same formula on ranks, so only the order counts. Both are ",
+  "computed across ", UNIT_DESC, n_units, ", and with few units one unit changing rank moves ρ or r a lot. ",
+  "Bivariate Moran's I = mean over pixels of `z(metabolite) × z̄(feature around the pixel)` and uses every pixel. ",
+  "A metabolite with a clear compartment pattern (for example ×2 in an ROI type) agrees across all three; one ",
+  "whose regions sit near ×1 gives small changes that differ by method - read those as no change.\n\n"))
+k <- 0
+for (meas in AC_MEASURES) {
+  d <- ac_load(meas)
+  if (is.null(d) || !nrow(d)) next
+  feats <- unique(d$y_var)
+  feats <- feats[Reduce(`|`, lapply(ROI_VARIANTS, function(pt) pt$keep(feats)), FALSE)]
+  feats <- feats[order(is_roi_decay(feats), feats)]
+  if (!length(feats)) next
+  k <- k + 1
+  cat(sprintf("\n\n## %d.%d %s {.tabset}\n\n", sec("anatomical_corr"), k, AC_LAB[[meas]]))
+  for (f in feats) {
+    ep <- e_plot(filter(d, y_var == f), meas)
+    cat(sprintf("\n\n### %s\n\n", tools::toTitleCase(feat_label(f))))
+    if (!is.null(ep$plot)) print(ep$plot)
+    if (!is.na(ep$B) && nrow(ep$w)) {
+      up <- ep$w %>% filter(dr > 0) %>% arrange(desc(dr)) %>% slice_head(n = 1)
+      dn <- ep$w %>% filter(dr < 0) %>% arrange(dr) %>% slice_head(n = 1)
+      cat("\n\n")
+      if (nrow(up)) cat(sprintf("* **%s** - largest increase with %s (Δ%s = %+.2f)\n",
+                                up$lab, feat_label(f), AC_SYM[[meas]], up$dr))
+      if (nrow(dn)) cat(sprintf("* **%s** - largest decrease with %s (Δ%s = %+.2f)\n",
+                                dn$lab, feat_label(f), AC_SYM[[meas]], dn$dr))
+    }
+    cat("\n\n")
+  }
+}
+if (k == 0) cat("\n\n_No metabolite x ROI results found for the measures listed under `anatomical_corr.measures`._\n\n")
+```
+
+---
+
+# `r sec('spearman')`. Spearman correlations {.tabset}
+
+*Rank correlation across `r UNIT_DESC` - set by `stats.level` in the report YAML. Pooled tabs
+combine the units of every section in that condition.*
+
+```{r spearman, results='asis', fig.width=12, fig.height=HM_H}
+emit_measure(function(k) corr_tabs(stat_table("spearman", k)),
+             sec("spearman"), "Spearman ρ", "ρ")
+```
+
+---
+
+# `r sec('pearson')`. Pearson correlations {.tabset}
+
+*Linear correlation across `r UNIT_DESC` - more sensitive to a few very bright units than Spearman.*
+
+```{r pearson, results='asis', fig.width=12, fig.height=HM_H}
+emit_measure(function(k) corr_tabs(stat_table("pearson", k)),
+             sec("pearson"), "Pearson r", "r")
+```
+
+---
+
+# `r sec('moran')`. Bivariate Moran's I {.tabset}
+
+*Spatial co-location: whether X is high where Y is high **in the surrounding pixels**,
+`I = mean over pixels of ( z_X × z̄_Y )`, where `z̄_Y` is the mean standardised Y of the
+pixel's neighbours. Unlike the correlations this uses the neighbourhood, so it rewards shared regions rather than
+pixel-by-pixel agreement. "Combined" = size-weighted mean across sections (Stouffer q);
+condition means carry no stars. Always pixel-level - it is a spatial statistic - whatever
+`stats.level` says.*
+
+```{r moran-bv, results='asis', fig.width=12, fig.height=HM_H}
+emit_measure(function(k) moran_tabs(read_out(sprintf("moran_bivariate_desi_vs_%s_per_sample.csv", k)),
+                                    read_out(sprintf("moran_bivariate_desi_vs_%s_combined.csv", k))),
+             sec("moran"), "Bivariate Moran I", "I")
+```
+
+---
+
+# `r sec('tiles')`. Correlations on tiles {.tabset}
+
+```{r tiles-data, include=FALSE}
+TILE <- as.integer(get_opt(cfg, "tiles.size", 3))
+MIN_CELLS <- as.integer(get_opt(cfg, "tiles.min_cells", 3))
+tiles <- NULL
+if (!is.null(pix) && length(MET_COLS)) {
+  tiles <- lapply(setNames(SAMPLES, SAMPLES), function(s) {
+    g <- pix[pix$sample == s, ]; lk <- lattice_key(g)
+    tid <- paste(floor(lk$ix / TILE), floor(lk$iy / TILE))
+    cnt <- rowsum(rep(1, nrow(g)), tid)[, 1]
+    out <- list(met = rowsum(as.matrix(g[, MET_COLS, drop = FALSE]), tid, na.rm = TRUE) / cnt)
+    if (length(ROI_TYPES)) {
+      rg <- ifelse(in_roi_of(g$annotation), roi_group_of(g$annotation), NA)
+      R <- vapply(ROI_TYPES, function(t) as.numeric(!is.na(rg) & rg == t), numeric(nrow(g)))
+      R <- matrix(R, ncol = length(ROI_TYPES), dimnames = list(NULL, ROI_TYPES))
+      out$roi <- rowsum(R, tid) / cnt
+    }
+    if (length(GENE_COLS)) {
+      Xg <- as.matrix(g[, GENE_COLS, drop = FALSE]); ng <- rowsum((!is.na(Xg)) * 1, tid)
+      out$gene <- rowsum(Xg, tid, na.rm = TRUE) / pmax(ng, 1); out$gene[ng == 0] <- NA
+      colnames(out$gene) <- feat_label(GENE_COLS)
+    }
+    if (length(CELL_TYPES)) {
+      cs <- cell_px[cell_px$pixel_id %in% g$pixel_key, ]
+      ct <- tid[match(cs$pixel_id, g$pixel_key)]
+      tab <- unclass(table(factor(ct, levels = rownames(out$met)), factor(cs$cell_type, levels = CELL_TYPES)))
+      tot <- rowSums(tab); share <- tab / tot; share[tot < MIN_CELLS, ] <- NA
+      out$cell <- share
+    }
+    out
+  })
+}
+tile_cor <- function(ss, kind, method) {
+  M <- do.call(rbind, lapply(ss, function(s) tiles[[s]]$met))
+  F <- do.call(rbind, lapply(ss, function(s) tiles[[s]][[kind]]))
+  if (is.null(F) || is.null(M)) return(NULL)
+  keep <- rowSums(is.finite(F)) > 0
+  r <- suppressWarnings(cor(M[keep, , drop = FALSE], F[keep, , drop = FALSE],
+                            use = "pairwise.complete.obs", method = method))
+  list(r = r, n = sum(keep))
+}
+TILE_KINDS <- c(cell = "cell-type share", gene = "gene expression", roi = "ROI cover")
+TILE_SETS <- if (MULTI && length(COND_LEVELS) > 1) lapply(setNames(COND_LEVELS, COND_LEVELS), function(cn) names(COND)[COND == cn]) else
+             if (MULTI) list(`All sections` = SAMPLES) else setNames(list(SAMPLES), SAMPLES[1])
+TILE_W <- 13
+```
+
+*Correlation across tiles of `r TILE`×`r TILE` pixels (`r TILE * PX_UM` µm), all tiles of a condition
+together. Per tile: mean metabolite signal against the **share** of each cell type (tiles with ≥ `r MIN_CELLS`
+cells), mean gene expression, or the fraction covered by each ROI type. Red = the metabolite is higher
+where the partner is more common. Descriptive; no tests.*
+
+```{r tiles, results='asis', fig.width=TILE_W, fig.height=HM_H}
+if (is.null(tiles)) {
+  cat("No pixel table.\n\n")
+} else {
+  i <- 0
+  for (kind in names(TILE_KINDS)) {
+    if (is.null(tiles[[1]][[kind]])) next
+    res <- list()
+    for (meth in c("spearman", "pearson")) for (set in names(TILE_SETS)) {
+      tc <- tile_cor(TILE_SETS[[set]], kind, meth)
+      if (!is.null(tc)) res[[paste(meth, set, sep = "|")]] <- c(tc, method = meth, set = set)
+    }
+    if (!length(res)) next
+    i <- i + 1
+    cat(sprintf("\n\n## %d.%d Metabolite × %s {.tabset}\n\n", sec("tiles"), i, TILE_KINDS[[kind]]))
+    lim <- lims_sym(c(unlist(lapply(res, `[[`, "r")), 0.3))
+    for (k in names(res)) {
+      rr <- res[[k]]
+      d <- as.data.frame(as.table(rr$r), stringsAsFactors = FALSE); names(d) <- c("met", "feat", "val")
+      col_ord <- if (kind == "cell") names(sort(colMeans(do.call(rbind, lapply(TILE_SETS[[rr$set]],
+                   function(s) tiles[[s]]$cell)), na.rm = TRUE), decreasing = TRUE)) else
+                 if (kind == "roi") ROI_TYPES else hc_order(t(rr$r))
+      d <- d %>% mutate(lab = factor(feat_label(met), levels = rev(ord_labels(unique(feat_label(met))))),
+                        grp = group_factor(met), feat = factor(feat, levels = col_ord))
+      mlab <- if (rr$method == "spearman") "Spearman ρ" else "Pearson r"
+      p <- ggplot(d, aes(feat, lab, fill = val)) +
+        geom_tile(colour = "white", linewidth = 0.5) +
+        geom_text(aes(label = ifelse(is.finite(val), sprintf("%+.2f", val), "")), size = 2.3, colour = INK) +
+        fill_div(lim, mlab) + scale_x_discrete(position = "top") + theme_hm() +
+        theme(axis.text.x.top = element_text(angle = 90, hjust = 0, vjust = 0.5)) +
+        labs(title = sprintf("%s, metabolite vs %s (%s tiles of %d×%d DESI px)", mlab, TILE_KINDS[[kind]],
+                             format(rr$n, big.mark = ","), TILE, TILE),
+             subtitle = if (length(TILE_SETS) > 1 || MULTI) rr$set else NULL)
+      cat(sprintf("\n\n### %s%s\n\n", mlab, if (length(TILE_SETS) > 1) paste(" |", rr$set) else ""))
+      pad <- max(0, TILE_W - 5 - nlevels(d$feat) * 0.5)
+      print_grouped(facet_groups(p) + theme(plot.margin = margin(5, pad * 72, 5, 5)))
+      cat("\n\n")
+    }
+  }
+  if (i == 0) cat("\n\n_Nothing to correlate on tiles in this run._\n\n")
+}
+```
+
+---
+
+# `r sec('lisa')`. Local bivariate Moran - spatial maps {.tabset}
+
+*Where in the tissue two maps co-locate. **High-High** = X high here and Y high around
+here; **Low-High** = X low where Y is high around it. Grey = not significant. Each tab shows
+`r if (is.null(LISA_PAIRS)) paste("the top", if (is.null(LISA_TOP)) "(all)" else LISA_TOP, "mapped pairs ranked by bivariate Moran's I") else "the pairs listed under lisa.pairs"`
+(set `lisa:` in the report YAML) - pick one from the list. For halo/decay columns and
+metabolite pairs most pixels come out significant, so read the local-I panel there.*
+
+*How significance works here: in the bivariate local Moran used (esda, conditional
+permutations) whether a pixel is significant depends only on how unusual the **second**
+map's neighbourhood is; the first map only decides the colour (High-High, Low-High, ...).
+Every metabolite x ROI map therefore has the same significant pixels - compare metabolites
+by their colours, not by which pixels are significant.*
+
+```{r lbv-helpers, include=FALSE}
+CLUSTER_COLS <- c("High–High" = DIV_HI, "Low–Low" = DIV_LO,
+                  "High–Low" = "#eda59c", "Low–High" = "#86b6ef", "n.s." = GRIDC)
+lisa_index <- function(sub) {
+  f <- unlist(lapply(LISA_DIRS, function(d) {
+    dd <- file.path(d, sub)
+    if (dir.exists(dd)) list.files(dd, "^local_bv__.*\\.csv$", full.names = TRUE) else character(0)
+  }))
+  f <- f[!duplicated(basename(f))]
+  setNames(f, basename(f))
+}
+safe_name <- function(s) gsub("[^A-Za-z0-9_-]", "_", s)   # same rule the pipeline uses for file names
+pair_files <- function(idx, a, b) {
+  nm <- c(sprintf("local_bv__%s__%s__%s.csv", SAMPLES, safe_name(a), safe_name(b)),
+          sprintf("local_bv__%s__%s__%s.csv", SAMPLES, safe_name(b), safe_name(a)))
+  unname(idx[intersect(nm, names(idx))])
+}
+# Rank the mapped pairs of one tab by pass-1 bivariate Moran's I (or keep lisa.pairs)
+select_pairs <- function(pt, idx) {
+  if (!length(idx)) return(NULL)
+  cand <- read_out(sprintf("moran_bivariate_desi_vs_%s_combined.csv", pt$key))
+  if (!is.null(cand)) {
+    cand <- transmute(cand, x_var, y_var, I = I_size_weighted)
+  } else {
+    sm <- bind_rows(lapply(LISA_DIRS, function(d) {
+      f <- list.files(file.path(d, pt$sub), "_summary\\.csv$", full.names = TRUE)
+      if (length(f)) data.table::fread(f[1], data.table = FALSE) else NULL
+    }))
+    if (!nrow(sm)) return(NULL)
+    cand <- sm %>% group_by(x_var, y_var) %>% summarise(I = mean(mean_I_local, na.rm = TRUE), .groups = "drop")
+  }
+  cand <- cand[pt$keep(cand$y_var), , drop = FALSE]
+  key <- function(a, b) ifelse(a < b, paste(a, b, sep = " ~~ "), paste(b, a, sep = " ~~ "))
+  if (!is.null(LISA_PAIRS)) {
+    want <- vapply(LISA_PAIRS, function(p) key(p[[1]], p[[2]]), character(1))
+    cand <- cand[key(cand$x_var, cand$y_var) %in% want, , drop = FALSE]
+  }
+  score <- switch(LISA_RANK, negative = -cand$I, absolute = abs(cand$I), cand$I)
+  cand <- cand[order(-score), , drop = FALSE]
+  files <- lapply(seq_len(nrow(cand)), function(i) pair_files(idx, cand$x_var[i], cand$y_var[i]))
+  keep <- lengths(files) > 0
+  cand <- cand[keep, , drop = FALSE]; files <- files[keep]
+  n_avail <- nrow(cand)
+  if (is.null(LISA_PAIRS) && !is.null(LISA_TOP) && n_avail > LISA_TOP) {
+    incl <- c(lapply(LISA_INCLUDE_CFG %||% list(), function(p) as.character(unlist(p))), RATIO_DEFS)
+    want <- vapply(incl, function(p) key(p[[1]], p[[2]]), character(1))
+    keep <- unique(c(seq_len(LISA_TOP), which(key(cand$x_var, cand$y_var) %in% want)))
+    cand <- cand[keep, , drop = FALSE]; files <- files[keep]
+  }
+  if (!nrow(cand)) return(NULL)
+  list(files = unlist(files), n_shown = nrow(cand), n_avail = n_avail)
+}
+load_lbv <- function(files) {
+  if (!length(files)) return(NULL)
+  map_dfr(sort(files), function(f) {
+    df <- data.table::fread(f, data.table = FALSE, check.names = FALSE)
+    if (!nrow(df) || !"quadrant_label" %in% names(df)) return(NULL)
+    sig <- as.logical(toupper(as.character(df$sig)))
+    lab <- recode(as.character(df$quadrant_label), HH = "High–High", LL = "Low–Low",
+                  HL = "High–Low", LH = "Low–High", .default = "n.s.")
+    tibble(sample = df$sample, x = df$x, y = df$y, local_I = df$local_I, metB = df$metB[1],
+           pair = paste(feat_label(df$metA[1]), "~", feat_label(df$metB[1])),
+           cluster = factor(ifelse(sig %in% TRUE, lab, "n.s."), levels = names(CLUSTER_COLS)))
+  })
+}
+map_theme <- theme_void(base_size = 10) +
+  theme(plot.title = element_text(size = 10, face = "bold", hjust = 0.5, colour = INK),
+        legend.text = element_text(colour = INK2), legend.position = "right")
+lbv_panels <- function(dp) {
+  am <- quantile(abs(dp$local_I), 0.98, na.rm = TRUE); if (!is.finite(am) || am == 0) am <- 1
+  blank <- function(s) ggplot() + map_theme +
+    labs(title = s, subtitle = "not mapped in this section") +
+    theme(plot.subtitle = element_text(colour = MUTED, hjust = 0.5, size = 9))
+  have <- unique(dp$sample)
+  cl <- lapply(SAMPLES, function(s) if (!s %in% have) blank(s) else
+                 ggplot(filter(dp, sample == s), aes(x, y, fill = cluster)) +
+                 geom_raster(show.legend = TRUE) +
+                 scale_fill_manual(values = CLUSTER_COLS, drop = FALSE, name = "Cluster") +
+                 scale_y_reverse() + coord_fixed() + map_theme + labs(title = s))
+  co <- lapply(SAMPLES, function(s) if (!s %in% have) blank(s) else
+                 ggplot(filter(dp, sample == s), aes(x, y, fill = local_I)) +
+                 geom_raster() + fill_div(c(-am, am), "local I") +
+                 scale_y_reverse() + coord_fixed() + map_theme + labs(title = s))
+  list(cl = cl, co = co)
+}
+LBV_H <- if (MULTI) 7 else 5.5
+```
+
+```{r lbv, results='asis', fig.width=13, fig.height=LBV_H, fig.retina=1}
+i <- 0
+for (pt in PARTNERS) {
+  sel <- select_pairs(pt, lisa_index(pt$sub))
+  if (is.null(sel)) next
+  lb <- load_lbv(sel$files)
+  if (is.null(lb)) next
+  lb <- lb[pt$keep(lb$metB), ]
+  if (!nrow(lb)) next
+  i <- i + 1
+  cat(sprintf("\n\n## %d.%d %s {.tabset .tabset-dropdown}\n\n", sec("lisa"), i, pt$label))
+  cat(sprintf("\n\n_%d of %d mapped pairs shown: the top %s by bivariate Moran's I, plus the ratio pairs and any listed under `lisa.include`. Set `lisa.top_n: null` in the report YAML to show all._\n\n",
+              sel$n_shown, sel$n_avail, if (is.null(LISA_TOP)) "(all)" else LISA_TOP))
+  for (pk in sort(unique(lb$pair))) {
+    pp <- lbv_panels(filter(lb, pair == pk))
+    cat(sprintf("\n\n### %s\n\n", pk))
+    if (!MULTI) {
+      print(pp$cl[[1]] + pp$co[[1]] + plot_annotation(title = pk))
+    } else {
+      print(wrap_plots(pp$cl, ncol = 3) + plot_layout(guides = "collect") +
+              plot_annotation(title = paste(pk, "| LISA clusters")))
+      print(wrap_plots(pp$co, ncol = 3) + plot_layout(guides = "collect") +
+              plot_annotation(title = paste(pk, "| local I")))
+    }
+    cat("\n\n")
+  }
+}
+if (i == 0) cat(sprintf(paste0(
+  "No per-pixel maps found in %s. They are written by a corrMSI run with ",
+  "`moran.outputs.local.write_pixel_maps: true` (pass 2) - add its `local_bv` folder to ",
+  "`lisa_dirs` in the report YAML.\n\n"), paste0("`", LISA_DIRS, "`", collapse = ", ")))
+```
+
+---
+
+# `r sec('neighbourhoods')`. Hotspot neighbourhoods {.tabset}
+
+```{r hs-data, include=FALSE}
+# cells (cell_px, CELL_TYPES) are loaded in the config chunk
+# Neighbourhood on the pixel lattice: hotspot pixels plus every pixel within HS_R
+offs <- local({
+  r <- ceiling(HS_R); g <- expand.grid(dx = -r:r, dy = -r:r)
+  g <- g[g$dx^2 + g$dy^2 <= HS_R^2 + 1e-9, ]; g$dx * 1e6 + g$dy
+})
+cnt <- function(sample, anchor, kind, n, total)
+  tibble(sample = sample, anchor = anchor, kind = kind, feature = names(n), n = as.numeric(n), total = total)
+hs <- NULL
+if (!is.null(pix) && length(MET_COLS)) {
+  parts <- list()
+  for (s in SAMPLES) {
+    g <- pix[pix$sample == s, ]
+    if (!nrow(g)) next
+    dx <- diff(sort(unique(g$x))); dx <- dx[dx > 1e-6]; sp <- if (length(dx)) min(dx) else 1
+    k  <- lattice_key(g)$key
+    rg <- factor(ifelse(in_roi_of(g$annotation), roi_group_of(g$annotation), "outside"),
+                 levels = c(ROI_TYPES, "outside"))
+    cs <- if (length(CELL_TYPES)) cell_px[cell_px$pixel_id %in% g$pixel_key, ] else NULL
+    gene_pos <- if (length(GENE_COLS)) as.matrix(g[, GENE_COLS, drop = FALSE]) > 0 else NULL
+    parts[[length(parts) + 1]] <- bind_rows(
+      cnt(s, ".section", "roi", table(rg), nrow(g)),
+      if (!is.null(cs) && nrow(cs)) cnt(s, ".section", "cell", table(factor(cs$cell_type, CELL_TYPES)), nrow(cs)),
+      if (!is.null(gene_pos)) cnt(s, ".section", "gene", colSums(gene_pos, na.rm = TRUE), colSums(!is.na(gene_pos))))
+    for (m in MET_COLS) {
+      # above the quantile AND above the floor - otherwise a mostly-zero metabolite
+      # would make every pixel a hotspot
+      v <- g[[m]]; hot <- which(hot_clean(v, k))
+      if (!length(hot)) next
+      near <- k %in% unique(as.vector(outer(k[hot], offs, "+")))
+      cn <- if (!is.null(cs)) cs[cs$pixel_id %in% g$pixel_key[near], ] else NULL
+      parts[[length(parts) + 1]] <- bind_rows(
+        cnt(s, m, "roi", table(rg[hot]), length(hot)),
+        if (!is.null(cn) && nrow(cn)) cnt(s, m, "cell", table(factor(cn$cell_type, CELL_TYPES)), nrow(cn)),
+        if (!is.null(gene_pos)) cnt(s, m, "gene", colSums(gene_pos[near, , drop = FALSE], na.rm = TRUE), colSums(!is.na(gene_pos[near, , drop = FALSE]))))
+    }
+  }
+  hs <- bind_rows(parts) %>% mutate(cond = unname(COND[sample]))
+}
+pool_pct <- function(d) d %>% group_by(anchor, kind, feature) %>%
+  summarise(n = sum(n), total = sum(total), .groups = "drop") %>% mutate(pct = ifelse(total > 0, 100 * n / total, NA_real_))
+hs_tabs <- list()
+if (!is.null(hs)) {
+  if (MULTI) for (cn in COND_LEVELS) hs_tabs[[paste0(cn, " (pooled)")]] <- pool_pct(filter(hs, cond == cn))
+  for (s in SAMPLES) if (any(hs$sample == s)) hs_tabs[[s]] <- pool_pct(filter(hs, sample == s))
+}
+KIND_LAB <- c(cell = "Cell types", gene = "Genes", roi = "ROI types")
+KIND_UNIT <- c(cell = "% of the cells near the hotspot",
+               gene = "% of nearby cell-containing pixels expressing the gene",
+               roi  = "% of hotspot pixels inside each ROI type")
+feat_disp <- function(kind, f) if (kind == "gene") feat_label(f) else f
+```
+
+*What surrounds each metabolite's hotspot (`r HS_DESC`) in each section: the hotspot plus a
+`r HS_R * PX_UM` µm rim. Number = % near the hotspot; top row = the same % over the whole section;
+colour = the difference in percentage points (red = enriched near the hotspot).*
+
+* **Cell types**: % of nearby cells of each type (`r if (CELL_SRC == "all") "every cell, in the pixel that contains it" else if (CELL_SRC == "radius") "only cells linked to a pixel by the radius rule" else "no cell data in this run"`).
+* **Genes**: % of nearby cell-containing pixels expressing the gene.
+* **ROI types**: % of the hotspot pixels inside each ROI type.
+
+*Example: airways are 6% of a section and hold 21% of a hotspot: tile 21, colour +15.*
+
+```{r hs-overview, results='asis', fig.width=13, fig.height=HM_H}
+emit_hs_overview <- function(kind, num) {
+  tabs <- lapply(hs_tabs, function(d) filter(d, kind == !!kind))
+  tabs <- tabs[vapply(tabs, nrow, integer(1)) > 0]
+  if (!length(tabs)) return(invisible(FALSE))
+  cat(sprintf("\n\n## %s %s near hotspots {.tabset}\n\n", num, KIND_LAB[[kind]]))
+  for (l in names(tabs)) {
+    d <- tabs[[l]]
+    base <- d %>% filter(anchor == ".section") %>% select(feature, base = pct)
+    a <- d %>% filter(anchor != ".section") %>% inner_join(base, by = "feature") %>%
+      mutate(diff = pct - base, row = feat_label(anchor), grp = met_group(anchor))
+    col_ord <- base %>% arrange(desc(base)) %>% pull(feature)
+    rows <- bind_rows(a, base %>% mutate(row = "Whole section", grp = "Section", pct = base, diff = NA_real_))
+    rows <- rows %>% mutate(row = factor(row, levels = rev(c("Whole section", ord_labels(unique(a$row))))),
+                            grp = factor(grp, levels = c("Section", GROUP_LEVELS)),
+                            feature = factor(feature, levels = col_ord),
+                            lab = ifelse(pct >= 10 | pct == 0, sprintf("%.0f", pct), sprintf("%.1f", pct)))
+    lim <- lims_sym(a$diff)
+    p <- ggplot(rows, aes(feature, row, fill = diff)) +
+      geom_tile(colour = "white", linewidth = 0.5) +
+      geom_text(aes(label = lab, fontface = ifelse(row == "Whole section", "bold", "plain")),
+                size = 2.3, colour = INK) +
+      fill_div(lim, "Difference\nfrom section\n(% points)", na.value = DIV_MID) +
+      scale_x_discrete(position = "top", labels = function(f) feat_disp(kind, f)) +
+      theme_hm() + theme(axis.text.x.top = element_text(angle = 90, hjust = 0, vjust = 0.5)) +
+      labs(title = paste(KIND_LAB[[kind]], "near each metabolite hotspot |", l),
+           subtitle = paste0("Numbers = ", KIND_UNIT[[kind]], ". Top row = whole section."))
+    cat(sprintf("\n\n### %s\n\n", l)); print_grouped(facet_groups(p)); cat("\n\n")
+  }
+  invisible(TRUE)
+}
+if (is.null(hs)) {
+  cat("No pixel table - nothing to summarise.\n\n")
+} else {
+  i <- 0
+  for (kd in c("cell", "gene", "roi")) if (isTRUE(emit_hs_overview(kd, sprintf("%d.%d", sec("neighbourhoods"), i + 1)))) i <- i + 1
+}
+```
+
+```{r hs-by-met, results='asis', fig.width=13, fig.height=6.5}
+if (!is.null(hs)) {
+  kinds <- intersect(c("cell", "gene", "roi"), unique(hs$kind))
+  cat(sprintf("\n\n## %d.%d By metabolite {.tabset .tabset-dropdown}\n\n", sec("neighbourhoods"), length(kinds) + 1))
+  if (TWO_COND) {
+    cat(sprintf(paste0("\n\n*Choose a metabolite. Number = %% near the hotspot; colour = excess over the whole ",
+                       "section (%% points), per condition with its sections pooled. Middle: change in that ",
+                       "excess, %s − %s.*\n\n"), TRT_COND, REF_COND))
+    pc <- bind_rows(lapply(c(REF_COND, TRT_COND), function(cn) pool_pct(filter(hs, cond == cn)) %>% mutate(cond = cn)))
+    for (m in MET_SORTED) {
+      outs <- Filter(Negate(is.null), lapply(kinds, function(kd) {
+        d <- pc %>% filter(kind == kd, anchor %in% c(m, ".section")) %>%
+          transmute(cond, where = ifelse(anchor == ".section", "base", "near"), feature, pct) %>%
+          pivot_wider(names_from = where, values_from = pct)
+        if (!all(c("near", "base") %in% names(d))) return(NULL)
+        d <- mutate(d, diff = near - base, txt = ifelse(is.finite(near), sprintf("%.0f", near), ""))
+        w <- full_join(d %>% filter(cond == REF_COND) %>% transmute(x_var = feature, rA = diff, tA = txt),
+                       d %>% filter(cond == TRT_COND) %>% transmute(x_var = feature, rB = diff, tB = txt),
+                       by = "x_var") %>% mutate(lab = feat_disp(kd, x_var))
+        out <- delta_columns(w, REF_COND, TRT_COND, "near hotspot\n− whole section\n(% points)", groups = FALSE,
+                             delta_title = sprintf("Δ %s − %s", TRT_COND, REF_COND))
+        if (is.null(out)) NULL else list(kind = kd, n = nrow(w), plot = out$plot)
+      }))
+      if (!length(outs)) next
+      cat(sprintf("\n\n### %s\n\n", met_tab_label(m)))
+      for (o in outs) {
+        cat(sprintf("\n\n**%s around the %s hotspots**\n\n", KIND_LAB[[o$kind]], feat_label(m)))
+        print_sized(o$plot, 9, max(2.6, 1.3 + 0.21 * o$n))
+      }
+      cat("\n\n")
+    }
+  } else {
+    pooled <- pool_pct(hs) %>% mutate(tab = SAMPLES[1])
+    for (m in MET_SORTED) {
+      panels <- lapply(kinds, function(kd) {
+        d <- pooled %>% filter(kind == kd, anchor %in% c(m, ".section")) %>%
+          mutate(where = ifelse(anchor == ".section", "Whole section", "Near hotspot"),
+                 feat = feat_disp(kd, feature))
+        if (!nrow(d)) return(NULL)
+        ord <- d %>% filter(where == "Near hotspot") %>% group_by(feat) %>%
+          summarise(v = mean(pct)) %>% arrange(v) %>% pull(feat)
+        d$feat <- factor(d$feat, levels = unique(c(ord, d$feat)))
+        d$where <- factor(d$where, levels = c("Whole section", "Near hotspot"))
+        ggplot(d, aes(pct, feat, fill = where)) +
+          geom_col(position = position_dodge(0.8), width = 0.75) +
+          geom_text(data = filter(d, where == "Near hotspot"),
+                    aes(label = sprintf("%.0f%%", pct)), position = position_nudge(y = 0.2),
+                    hjust = -0.15, size = 2.5, colour = INK2) +
+          scale_fill_manual(values = c("Whole section" = NEUTRAL, "Near hotspot" = SLOT[1]), name = NULL,
+                            breaks = c("Near hotspot", "Whole section")) +
+          scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+          theme_report(10) + theme(axis.title.y = element_blank(), panel.grid.major.y = element_blank()) +
+          labs(x = KIND_UNIT[[kd]], title = KIND_LAB[[kd]])
+      })
+      panels <- Filter(Negate(is.null), panels)
+      if (!length(panels)) next
+      cat(sprintf("\n\n### %s\n\n", met_tab_label(m)))
+      print(wrap_plots(panels, nrow = 1) + plot_layout(guides = "collect") +
+              plot_annotation(title = paste("Around the", feat_label(m), "hotspots"),
+                              theme = theme(plot.title = element_text(face = "bold", colour = INK))))
+      cat("\n\n")
+    }
+  }
+}
+```
+
+```{r cl-data, include=FALSE}
+# Each cell takes the signal of the pixel it sits in (or the mean of the pixels within
+# cell_levels.halo_px). A cell type's level = mean over its cells; compared with the mean
+# over all cells, within each compartment when cell_levels.reference = compartment.
+CL_HALO <- as.numeric(get_opt(cfg, "cell_levels.halo_px", 0))
+CL_MIN  <- as.integer(get_opt(cfg, "cell_levels.min_cells", 5))
+CL_MIN_TYPE <- as.integer(get_opt(cfg, "cell_levels.min_cells_type", 20))
+CL_REF  <- tolower(get_opt(cfg, "cell_levels.reference", "compartment"))
+CL_BY   <- get_opt(cfg, "cell_levels.group_by", "Lineage")
+cl_meta <- local({
+  p <- abs_path(get_opt(cfg, "cell_levels.metadata", NULL))
+  if (is.null(p) || !file.exists(p)) return(NULL)
+  d <- data.table::fread(p, data.table = FALSE, encoding = "UTF-8", colClasses = "character")
+  names(d) <- trimws(names(d)); d[] <- lapply(d, trimws)
+  if (all(c("Cell_type", CL_BY) %in% names(d))) d else NULL
+})
+lin_map <- if (is.null(cl_meta)) character(0) else setNames(cl_meta[[CL_BY]], cl_meta$Cell_type)
+lin_map <- lin_map[!is.na(lin_map) & nzchar(lin_map)]
+lineage_of <- function(ct) { l <- unname(lin_map[as.character(ct)]); ifelse(is.na(l), "other", l) }
+LIN_LEVELS <- unique(c(intersect(unique(unname(lin_map)), lineage_of(CELL_TYPES)),
+                       if (any(lineage_of(CELL_TYPES) == "other")) "other"))
+CL_LIN <- length(lin_map) > 0
+CT_ORDER <- CELL_TYPES[order(match(lineage_of(CELL_TYPES), LIN_LEVELS),
+                             match(CELL_TYPES, names(lin_map)), CELL_TYPES)]
+smooth_px <- function(V, key, r) {           # mean over the pixels within r (lattice units)
+  if (r <= 0) return(V)
+  S <- matrix(0, nrow(V), ncol(V), dimnames = dimnames(V)); n <- numeric(nrow(V))
+  for (o in disk(r)) {
+    j <- match(key + o, key); ok <- !is.na(j)
+    S[ok, ] <- S[ok, ] + V[j[ok], , drop = FALSE]; n[ok] <- n[ok] + 1
+  }
+  S / pmax(n, 1)
+}
+cl_lfc <- NULL; cl_nsec <- 0
+if (HAS_CL) {
+  eps <- vapply(MET_COLS, function(m) unit_eps(pix[[m]]), numeric(1))
+  strat_on <- CL_REF == "compartment" && length(ROI_TYPES) > 0
+  lf <- list()
+  for (s in SAMPLES) {
+    g  <- pix[pix$sample == s, , drop = FALSE]
+    cs <- cell_px[cell_px$pixel_id %in% g$pixel_key, , drop = FALSE]
+    if (!nrow(cs)) next
+    cl_nsec <- cl_nsec + 1
+    N <- unclass(table(factor(cs$pixel_id, levels = g$pixel_key), factor(cs$cell_type, levels = CELL_TYPES)))
+    N <- matrix(as.numeric(N), nrow = nrow(g), dimnames = list(NULL, CELL_TYPES))
+    V <- as.matrix(g[, MET_COLS, drop = FALSE]); V[!is.finite(V)] <- 0
+    V <- smooth_px(V, lattice_key(g)$key, CL_HALO)
+    tot <- rowSums(N)
+    strata <- if (strat_on) g$.comp else rep("all", nrow(g))
+    acc <- matrix(0, length(CELL_TYPES), length(MET_COLS), dimnames = list(CELL_TYPES, MET_COLS))
+    wsum <- setNames(numeric(length(CELL_TYPES)), CELL_TYPES)
+    for (st in unique(strata)) {
+      r <- strata == st
+      if (sum(tot[r]) < CL_MIN) next
+      ref <- colSums(tot[r] * V[r, , drop = FALSE]) / sum(tot[r])
+      nT  <- colSums(N[r, , drop = FALSE])
+      lvl <- crossprod(N[r, , drop = FALSE], V[r, , drop = FALSE]) / pmax(nT, 1)
+      lfc <- log2(sweep(lvl, 2, eps, "+")) - matrix(log2(ref + eps), nrow(lvl), ncol(lvl), byrow = TRUE)
+      acc <- acc + nT * lfc; wsum <- wsum + nT
+    }
+    keep <- names(wsum)[wsum >= CL_MIN_TYPE]
+    if (!length(keep)) next
+    lf[[s]] <- tibble(sample = s, cell_type = rep(keep, times = length(MET_COLS)),
+                      met = rep(MET_COLS, each = length(keep)),
+                      lfc = as.vector(acc[keep, , drop = FALSE] / wsum[keep]),
+                      n_cells = rep(unname(wsum[keep]), times = length(MET_COLS)))
+  }
+  cl_lfc <- bind_rows(lf)
+  if (!nrow(cl_lfc)) cl_lfc <- NULL
+}
+if (SHOW[["cell_levels"]] && is.null(cl_lfc)) {        # nothing to show after all: renumber
+  SHOW_CL <- FALSE; SHOW[["cell_levels"]] <- FALSE; SEC <- setNames(cumsum(SHOW), SEC_KEYS)
+}
+if (!is.null(cl_lfc) && length(RATIO_DEFS)) {      # ratio A/B: log2 change of A minus that of B
+  w <- cl_lfc %>% select(sample, cell_type, n_cells, met, lfc) %>% pivot_wider(names_from = met, values_from = lfc)
+  cl_lfc <- bind_rows(cl_lfc, bind_rows(lapply(seq_along(RATIO_DEFS), function(i) {
+    r <- RATIO_DEFS[[i]]
+    tibble(sample = w$sample, cell_type = w$cell_type, met = RATIO_NAMES[i], lfc = w[[r[1]]] - w[[r[2]]], n_cells = w$n_cells)
+  })))
+}
+if (!is.null(cl_lfc)) {
+  cl_lfc <- mutate(cl_lfc, cond = unname(COND[sample]))
+  cl_pool <- cl_lfc %>% group_by(cond, cell_type, met) %>%
+    summarise(lfc = weighted.mean(lfc, n_cells), n_cells = sum(n_cells), n_sec = n(), .groups = "drop")
+  CL_FEATS <- c(MET_SORTED, RATIO_NAMES)
+}
+cl_facet <- function(p, rows = TRUE) {
+  f <- as.formula(paste(if (rows && GROUPED) "grp" else ".", "~", if (CL_LIN) "lineage" else "."))
+  if (identical(deparse(f), ". ~ .")) return(p)
+  p + facet_grid(f, scales = "free", space = "free", switch = "y",
+                 labeller = labeller(grp = label_wrap_gen(14), lineage = label_wrap_gen(12))) +
+    theme(strip.placement = "outside",
+          strip.text.y.left = element_text(angle = 0, hjust = 0.5, face = "bold", size = 9),
+          strip.background.y = element_rect(fill = NEUTRAL, colour = NA),
+          strip.text.x = element_text(face = "bold", size = 9, colour = INK), strip.clip = "off",
+          panel.spacing = unit(4, "pt"))
+}
+x_fold <- function(l) {                      # fold axis that still has ticks for small changes
+  l <- l[is.finite(l)]; r <- range(c(l, 0))
+  if (diff(r) >= 2) return(x_ratio(l))
+  br <- pretty(r, 5)
+  scale_x_continuous(breaks = br, labels = sprintf("×%.2g", 2^br), expand = expansion(mult = c(0.04, 0.08)))
+}
+CL_REF_TXT <- if (CL_REF == "compartment" && length(ROI_TYPES))
+  sprintf("all cells in the same compartment (%s, outside-ROI)", paste(ROI_TYPES, collapse = ", ")) else "all cells in the section"
+CL_REF_SHORT <- if (CL_REF == "compartment" && length(ROI_TYPES)) "all cells in the same compartment" else "all cells in the section"
+CL_H <- max(4, 1.6 + 0.26 * length(CELL_TYPES) + 0.12 * length(LIN_LEVELS))   # one row per cell type
+```
+
+```{r cl-intro, results='asis'}
+if (SHOW_CL && !is.null(cl_lfc)) {
+  cat(sprintf("\n\n---\n\n# %d. Metabolites by cell type {.tabset}\n\n", sec("cell_levels")))
+  k <- sec("cell_levels")
+  cat(sprintf(paste0(
+    "*Metabolite signal where each cell type sits. Every cell takes the signal of %s; a cell type's ",
+    "level is the average over all its cells, compared with the average over %s - so a cell type is not ",
+    "simply credited with the chemistry of the compartment it lives in. **%d.1** shows every metabolite and ",
+    "type as a log2 fold change, **%d.2** one cell type at a time, **%d.3** one metabolite at a time with ",
+    "each section's value. Types with fewer than %d cells in a section are left out%s. Very common ",
+    "types (they make up much of the average) sit close to ×1 by construction.%s*\n\n"),
+    if (CL_HALO > 0) sprintf("the pixels within %g pixel(s) of it (%s)", CL_HALO, km(2 * CL_HALO + 1))
+      else sprintf("the pixel it sits in (%g µm)", PX_UM),
+    CL_REF_TXT, k, k, k,
+    CL_MIN_TYPE,
+    if (CL_LIN) sprintf("; cell types are grouped by `%s` from `cell_levels.metadata`", CL_BY) else "",
+    if (cl_nsec < 2) " One section has cell data, so this is descriptive - there are no replicate donors to test against." else
+      sprintf(" %d sections have cell data; descriptive, no tests.", cl_nsec)))
+}
+```
+
+```{r cl-overview, results='asis', fig.width=12, fig.height=HM_H}
+if (SHOW_CL && !is.null(cl_lfc)) {
+  conds <- intersect(COND_LEVELS, unique(cl_pool$cond))
+  cat(sprintf("\n\n## %d.1 Overview%s\n\n", sec("cell_levels"), if (length(conds) > 1) " {.tabset}" else ""))
+  for (cn in conds) {
+    d <- cl_pool %>% filter(cond == cn) %>%
+      mutate(row = feat_label(met), grp = group_factor(met),
+             ct = factor(cell_type, levels = CT_ORDER),
+             lineage = factor(lineage_of(cell_type), levels = LIN_LEVELS),
+             lab = ifelse(abs(lfc) >= 1, sprintf("%+.1f", lfc), ""))
+    d$row <- factor(d$row, levels = rev(ord_labels(unique(d$row))))
+    am <- quantile(abs(d$lfc), 0.98, na.rm = TRUE); if (!is.finite(am) || am == 0) am <- 1
+    p <- ggplot(d, aes(ct, row, fill = lfc)) +
+      geom_tile(colour = "white", linewidth = 0.5) +
+      geom_text(aes(label = lab), size = 2.2, colour = INK) +
+      fill_div(c(-am, am), "log2 fold\nvs all cells") +
+      theme_hm() + labs(title = paste("Metabolite signal by cell type |", cn),
+                        subtitle = paste0("log2 fold vs ", CL_REF_TXT, "; numbers where the change is at least ×2"))
+    if (length(conds) > 1) cat(sprintf("\n\n### %s\n\n", cn))
+    print_grouped(cl_facet(p))
+    cat("\n\n")
+  }
+}
+```
+
+```{r cl-by-type, results='asis', fig.width=9, fig.height=RATIO_H}
+if (SHOW_CL && !is.null(cl_lfc)) {
+  cat(sprintf("\n\n## %d.2 By cell type {.tabset .tabset-dropdown}\n\n", sec("cell_levels")))
+  for (ct in intersect(CT_ORDER, unique(cl_pool$cell_type))) {
+    d <- cl_pool %>% filter(cell_type == ct) %>%
+      mutate(lab = feat_label(met), grp = group_factor(met), cond = factor(cond, levels = COND_LEVELS))
+    if (!nrow(d)) next
+    first <- levels(droplevels(d$cond))[1]
+    d$lab <- factor(d$lab, levels = d %>% filter(cond == first) %>% arrange(lfc) %>% pull(lab) %>% unique())
+    ncell <- d %>% distinct(cond, n_cells) %>% mutate(t = sprintf("%s %s cells", format(n_cells, big.mark = ","), cond))
+    p <- ggplot(d, aes(lfc, lab, fill = lfc > 0)) +
+      geom_vline(xintercept = 0, colour = MUTED, linewidth = 0.5) +
+      geom_col(width = 0.72) +
+      scale_fill_manual(values = c(`TRUE` = DIV_HI, `FALSE` = DIV_LO), guide = "none") +
+      x_fold(d$lfc) + theme_report(11) +
+      theme(axis.title.y = element_blank(), panel.grid.major.y = element_blank()) +
+      labs(x = paste(ct, "vs", CL_REF_TXT, "(fold)"), title = paste("Metabolite signal around", ct),
+           subtitle = paste(ncell$t, collapse = " | "))
+    cat(sprintf("\n\n### %s%s\n\n", ct, if (CL_LIN) paste0("   (", lineage_of(ct), ")") else ""))
+    print_grouped(facet_groups(p, if (nlevels(droplevels(d$cond)) > 1) "cond" else NULL))
+    cat("\n\n")
+  }
+}
+```
+
+```{r cl-by-met, results='asis', fig.width=10, fig.height=CL_H}
+# One row per cell type (same order for every metabolite): a large dot per condition (the cells of
+# its sections pooled, as in the overview), a small dot per section, a line between the conditions.
+if (SHOW_CL && !is.null(cl_lfc)) {
+  cat(sprintf("\n\n## %d.3 By metabolite {.tabset .tabset-dropdown}\n\n", sec("cell_levels")))
+  conds <- intersect(COND_LEVELS, unique(cl_lfc$cond))
+  many <- length(conds) > 1
+  cat(sprintf("\n\n*Choose a metabolite. ×1 = %s. Large dot = %s, small dots = single sections%s.*\n\n",
+              CL_REF_TXT, if (many) "each condition (the cells of its sections pooled)" else "all sections pooled",
+              if (!many) "" else if (length(conds) == 2) sprintf(", line = from %s to %s", conds[1], conds[2])
+              else ", line = range across the conditions"))
+  nudge <- setNames(if (many) seq(0.17, -0.17, length.out = length(conds)) else 0, conds)
+  rows_of <- function(d) d %>% mutate(ct = factor(cell_type, levels = rev(CT_ORDER)),
+                                      lineage = factor(lineage_of(cell_type), levels = LIN_LEVELS),
+                                      cond = factor(cond, levels = conds))
+  for (f in intersect(CL_FEATS, unique(cl_lfc$met))) {
+    one <- rows_of(cl_lfc %>% filter(met == f, is.finite(lfc))) %>% mutate(patient = unname(PATIENT[sample]))
+    pool <- rows_of(cl_pool %>% filter(met == f, is.finite(lfc)))
+    if (!nrow(pool)) next
+    rng <- range(c(one$lfc, pool$lfc, 0)) + c(-0.01, 0.01)
+    step <- 0.5                                  # ×√2 ticks for small changes, coarser for wide ranges
+    while (diff(rng) / step > 8) step <- 2 * step
+    br <- seq(floor(rng[1] / step) * step, ceiling(rng[2] / step) * step, by = step)
+    seg <- pool %>% group_by(ct, lineage) %>% filter(n() > 1) %>%
+      summarise(lo = min(lfc, Inf), hi = max(lfc, -Inf), .groups = "drop")
+    p <- ggplot() + geom_vline(xintercept = 0, colour = MUTED, linewidth = 0.5)
+    if (nrow(seg)) p <- p + geom_segment(data = seg, aes(x = lo, xend = hi, y = ct, yend = ct),
+                                         colour = INK2, linewidth = 0.6)
+    p <- p +
+      geom_point(data = one, aes(lfc, ct, colour = cond, shape = patient), size = 1.9, alpha = 0.55,
+                 position = position_nudge(y = unname(nudge[as.character(one$cond)]))) +
+      geom_point(data = pool, aes(lfc, ct, colour = cond), size = 3.4) +
+      scale_colour_manual(values = COND_COLS, name = NULL, guide = if (many) "legend" else "none") +
+      scale_shape_manual(values = PAT_SHAPES, name = NULL, guide = if (n_distinct(one$patient) > 1) "legend" else "none") +
+      scale_x_continuous(limits = range(br), breaks = br, labels = lab_ratio2(br), expand = expansion(mult = 0.04)) +
+      theme_report(11) +
+      theme(axis.title.y = element_blank(), panel.grid.major.y = element_line(colour = "#f1f0ea", linewidth = 0.3)) +
+      labs(x = paste("signal around the cell type vs", CL_REF_SHORT),
+           title = paste(feat_label(f), "around each cell type"),
+           subtitle = if (many) "Large dot = condition (cells of its sections pooled) | small = single sections | line = the change"
+                      else "Large dot = all sections pooled | small = single sections")
+    if (CL_LIN) p <- p +
+      facet_grid(lineage ~ ., scales = "free_y", space = "free_y", switch = "y",
+                 labeller = labeller(lineage = label_wrap_gen(10))) +
+      theme(strip.placement = "outside", strip.text.y.left = element_text(angle = 0, face = "bold", size = 9, colour = INK),
+            strip.background.y = element_rect(fill = "#ecebe6", colour = NA), panel.spacing.y = unit(5, "pt"))
+    cat(sprintf("\n\n### %s\n\n", met_tab_label(f)))
+    print(p)
+    cat("\n\n")
+  }
+}
+```
+
+---
+
+# `r sec('roi_groups')`. ROI group analysis {.tabset}
+
+*One value per ROI polygon (mean signal); outside = outside the annotated ROIs,
+not proven parenchyma. These plots are descriptive and carry no treatment stars.
+Use biological_contrasts.csv for tests across independent donors or mice.*
+
+```{r roi-data, include=FALSE}
+roi_means <- NULL
+if (!is.null(pix) && length(MET_COLS)) {
+  pa <- pix %>% mutate(annotation = as.character(annotation), in_roi = in_roi_of(annotation),
+                       roi_group = ifelse(in_roi, roi_group_of(annotation), "outside"),
+                       roi_id = ifelse(in_roi, annotation, "outside"))
+  roi_means <- pa %>% group_by(sample, roi_id, roi_group) %>%
+    summarise(n_px = n(), across(all_of(MET_COLS), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+    mutate(cond = factor(unname(COND[sample]), levels = COND_LEVELS),
+           roi_group = factor(roi_group, levels = c(ROI_TYPES, "outside")))
+}
+roi_test <- function(d) {
+  # ROI plots show distributions only. Treatment tests live in biological_contrasts.csv.
+  tibble(p_all = NA_real_)
+}
+
+test_data <- function(met) {               # the units the stars are computed on
+  if (STATS_LEVEL == "pixel")
+    return(tibble(roi_group = factor(ifelse(pix$.comp == OUTSIDE_COMPARTMENT, "outside", pix$.comp),
+                                     levels = c(ROI_TYPES, "outside")),
+                  cond = factor(unname(COND[pix$sample]), levels = COND_LEVELS), value = pix[[met]]))
+  d <- roi_means %>% transmute(sample, roi_id, roi_group, cond, value = .data[[met]])
+  if (STATS_LEVEL == "patient") d <- d %>% group_by(sample, roi_group, cond) %>%
+    summarise(value = mean(value, na.rm = TRUE), .groups = "drop")
+  d
+}
+# Bars and violins take the condition colours; the ROI type is named on the axis.
+roi_plot <- function(met, kind) {
+  d <- roi_means %>% transmute(sample, roi_id, roi_group, cond, value = .data[[met]])
+  dodge <- position_dodge(0.8)
+  if (kind == "bar") {
+    s <- d %>% group_by(roi_group, cond) %>%
+      summarise(mean = mean(value, na.rm = TRUE), sd = sd(value, na.rm = TRUE), .groups = "drop")
+    p <- ggplot(s, aes(roi_group, mean, fill = cond)) +
+      geom_col(position = dodge, width = 0.72) +
+      geom_errorbar(aes(ymin = pmax(mean - sd, 0), ymax = mean + sd, group = cond), position = dodge,
+                    width = 0.18, colour = INK2)
+  } else {
+    p <- ggplot(d, aes(roi_group, value, fill = cond)) +
+      geom_violin(position = dodge, colour = NA, trim = TRUE, scale = "width", width = 0.75, alpha = 0.35) +
+      stat_summary(aes(group = cond), fun = median, geom = "crossbar", width = 0.4,
+                   position = dodge, colour = INK, linewidth = 0.35, show.legend = FALSE)
+  }
+  pt_cols <- if (kind == "bar") setNames(rep(INK, length(COND_COLS)), names(COND_COLS)) else COND_COLS
+  p <- p +
+    geom_point(data = d, aes(roi_group, value, group = cond, colour = cond), inherit.aes = FALSE,
+               position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.8, seed = 1),
+               size = 1.3, alpha = if (kind == "bar") 0.55 else 0.8, show.legend = FALSE) +
+    scale_fill_manual(values = COND_COLS, name = NULL) +
+    scale_colour_manual(values = pt_cols, guide = "none") +
+    guides(fill = guide_legend(override.aes = list(alpha = 1))) +
+    scale_x_discrete(labels = tools::toTitleCase) +
+    scale_y_continuous(labels = label_scientific(), expand = expansion(mult = c(0, 0.12))) +
+    theme_report(11) + theme(axis.title.x = element_blank(), panel.grid.major.x = element_blank()) +
+    labs(y = "Mean intensity per ROI", title = feat_label(met))
+  tst <- roi_test(test_data(met))
+  if ("p" %in% names(tst)) tst <- tst %>% select(-y) %>%
+    inner_join(d %>% group_by(roi_group) %>% summarise(y = max(value, na.rm = TRUE), .groups = "drop"), by = "roi_group")
+  if ("p" %in% names(tst)) {
+    p <- p + geom_text(data = tst, aes(roi_group, y * 1.06, label = sig_stars(p)),
+                       inherit.aes = FALSE, size = 5, colour = INK)
+  } else if (!is.na(tst$p_all)) {
+    p <- p + labs(subtitle = sprintf("Kruskal-Wallis across ROI types: p = %.2g", tst$p_all))
+  }
+  if (n_distinct(d$cond) < 2) p <- p + theme(legend.position = "none")
+  p
+}
+```
+
+## `r sec('roi_groups')`.1 Heatmap (scaled)
+
+```{r roi-heatmap, fig.width=13, fig.height=8}
+if (!is.null(roi_means) && any(roi_means$roi_group != "outside", na.rm = TRUE)) {
+  hm <- roi_means %>% filter(roi_group != "outside") %>% arrange(roi_group, cond, sample)
+  mat <- hm %>% select(all_of(MET_SORTED)) %>% as.matrix() %>% scale()
+  mat[!is.finite(mat)] <- 0
+  rownames(mat) <- paste(hm$sample, hm$roi_id, sep = " | ")
+  colnames(mat) <- feat_label(colnames(mat))
+  ta <- if (GROUPED) HeatmapAnnotation(group = met_group(MET_SORTED), col = list(group = GROUP_COLS),
+                                       show_annotation_name = FALSE) else NULL
+  ra <- rowAnnotation(`ROI type` = as.character(hm$roi_group),
+                      Condition = as.character(hm$cond),
+                      col = list(`ROI type` = ROI_COLS[ROI_TYPES], Condition = COND_COLS),
+                      show_legend = c(TRUE, MULTI), show_annotation_name = TRUE,
+                      annotation_name_side = "top", annotation_name_rot = 90,
+                      annotation_name_gp = gpar(fontsize = 9, fontface = "bold"),
+                      annotation_legend_param = list(Condition = list(at = COND_LEVELS)))
+  draw(Heatmap(mat, name = "z-score", col = colorRamp2(c(-2, 0, 2), c(DIV_LO, DIV_MID, DIV_HI)),
+               cluster_rows = FALSE, cluster_columns = (WITHIN == "cluster"),
+               column_split = if (GROUPED) group_factor(MET_SORTED) else NULL, top_annotation = ta,
+               column_title_gp = gpar(fontsize = 8, fontface = "bold"), column_title_rot = 90,
+               row_split = factor(toupper(as.character(hm$roi_group)), levels = toupper(ROI_TYPES)),
+               row_title_rot = 0, left_annotation = ra,
+               show_row_names = nrow(mat) <= 60, row_names_gp = gpar(fontsize = 7),
+               column_names_gp = gpar(fontsize = 8), border = TRUE))
+} else cat("No annotated ROI means available for a heatmap.")
+```
+
+## `r sec('roi_groups')`.2 Bar plots (mean ± SD) {.tabset .tabset-dropdown}
+
+```{r roi-bars, results='asis', fig.width=7, fig.height=4.5}
+if (!is.null(roi_means)) for (met in MET_SORTED) {
+  cat(sprintf("\n\n### %s\n\n", met_tab_label(met))); print(roi_plot(met, "bar")); cat("\n\n")
+}
+```
+
+## `r sec('roi_groups')`.3 Violin + points {.tabset .tabset-dropdown}
+
+```{r roi-violin, results='asis', fig.width=7, fig.height=4.5}
+if (!is.null(roi_means)) for (met in MET_SORTED) {
+  cat(sprintf("\n\n### %s\n\n", met_tab_label(met))); print(roi_plot(met, "violin")); cat("\n\n")
+}
+```
+
+---
+
+# `r sec('pca')`. PCA {.tabset}
+
+*Principal components of the scaled metabolite means, one point per ROI polygon. Fitting the PCA
+within one condition pulls the anatomy apart; fitting it within one ROI type pulls the treatment
+apart. Crosses = group centres, ellipses = 68% of a group's ROIs (drawn from 4 ROIs), shapes =
+donors/animals. Right: the metabolites with the largest loadings on PC1 and PC2 (bars to the right =
+higher on the positive side of the axis; grey, because red and blue here are the conditions).*
+
+```{r pca-compute, include=FALSE}
+run_pca <- function(X) {
+  ok <- vapply(as.data.frame(X), function(v) isTRUE(sd(v, na.rm = TRUE) > 0), logical(1))
+  if (sum(ok) < 2 || nrow(X) < 3) return(NULL)
+  prcomp(X[, ok, drop = FALSE], center = TRUE, scale. = TRUE)
+}
+ve <- function(p) round(summary(p)$importance[2, 1:2] * 100, 1)
+roi_units <- if (is.null(roi_means)) NULL else roi_means %>% filter(roi_group != "outside") %>%
+  mutate(patient = unname(PATIENT[sample]), roi_group = as.character(roi_group), cond = as.character(cond)) %>%
+  drop_na(all_of(MET_COLS))
+pca_view <- function(dd, by, cols, title) {
+  if (is.null(dd) || nrow(dd) < 4 || n_distinct(dd[[by]]) < 2) return(NULL)
+  p_obj <- run_pca(as.matrix(dd[, MET_COLS]))
+  if (is.null(p_obj)) return(NULL)
+  sc <- bind_cols(as.data.frame(p_obj$x[, 1:2]), dd[, c("sample", "patient", "roi_group", "cond")])
+  sc$g <- sc[[by]]
+  v <- ve(p_obj)
+  cen <- sc %>% group_by(g) %>% summarise(PC1 = mean(PC1), PC2 = mean(PC2), n = n(), .groups = "drop")
+  sp <- ggplot(sc, aes(PC1, PC2, colour = g)) +
+    geom_hline(yintercept = 0, colour = GRIDC) + geom_vline(xintercept = 0, colour = GRIDC) +
+    stat_ellipse(data = filter(sc, g %in% cen$g[cen$n >= 4]), aes(group = g), level = 0.68,
+                 linewidth = 0.5, show.legend = FALSE) +
+    geom_point(aes(shape = patient), size = 2.4, alpha = 0.85) +
+    geom_point(data = cen, aes(PC1, PC2, colour = g), shape = 3, size = 6, stroke = 1.5,
+               inherit.aes = FALSE, show.legend = FALSE) +
+    scale_colour_manual(values = cols, breaks = names(cols), name = NULL) +
+    scale_shape_manual(values = PAT_SHAPES, name = NULL) +
+    theme_report(12) + labs(x = sprintf("PC1 (%.1f%%)", v[1]), y = sprintf("PC2 (%.1f%%)", v[2]), title = title)
+  ld <- as.data.frame(p_obj$rotation[, 1:2]) %>% rownames_to_column("variable") %>%
+    pivot_longer(c(PC1, PC2)) %>% group_by(name) %>% slice_max(abs(value), n = 10, with_ties = FALSE) %>%
+    ungroup() %>% mutate(variable = feat_label(variable), key = paste(variable, name, sep = "___"))
+  lp <- ggplot(ld, aes(value, reorder(key, value), fill = value > 0)) +
+    geom_col(width = 0.7, show.legend = FALSE) + facet_wrap(~name, scales = "free_y", ncol = 1) +
+    scale_y_discrete(labels = function(x) sub("___.*$", "", x)) +
+    scale_fill_manual(values = c(`TRUE` = INK2, `FALSE` = MUTED)) +       # not red/blue: those are conditions
+    geom_vline(xintercept = 0, colour = INK2, linewidth = 0.3) +
+    theme_report(10) + theme(panel.grid.major.y = element_blank()) +
+    labs(x = "Loading", y = NULL, title = "Largest loadings")
+  sp + lp + plot_layout(widths = c(1.7, 1))
+}
+```
+
+```{r pca-anatomy, results='asis', fig.width=12, fig.height=6}
+cat(sprintf("\n\n## %d.1 ROI types within each condition {.tabset}\n\n", sec("pca")))
+k <- 0
+if (!is.null(roi_units) && n_distinct(roi_units$roi_group) >= 2) for (cn in COND_LEVELS) {
+  p <- pca_view(filter(roi_units, cond == cn), "roi_group", ROI_COLS, sprintf("%s | ROI types", cn))
+  if (is.null(p)) next
+  k <- k + 1
+  cat(sprintf("\n\n### %s\n\n", cn)); print(p); cat("\n\n")
+}
+if (k == 0) cat("\n\n_Needs at least two ROI types with 4 or more ROIs in a condition._\n\n")
+```
+
+```{r pca-treatment, results='asis', fig.width=12, fig.height=6}
+if (TWO_COND) {
+  cat(sprintf("\n\n## %d.2 %s vs %s within each ROI type {.tabset}\n\n", sec("pca"), TRT_COND, REF_COND))
+  k <- 0
+  if (!is.null(roi_units)) for (rt in ROI_TYPES) {
+    p <- pca_view(filter(roi_units, roi_group == rt), "cond", COND_COLS,
+                  sprintf("%s | %s vs %s", tools::toTitleCase(rt), TRT_COND, REF_COND))
+    if (is.null(p)) next
+    k <- k + 1
+    cat(sprintf("\n\n### %s\n\n", tools::toTitleCase(rt))); print(p); cat("\n\n")
+  }
+  if (k == 0) cat("\n\n_Needs 4 or more ROIs of a type across both conditions._\n\n")
+}
+```
+
+```{r pca-pixels, results='asis', fig.width=9, fig.height=6}
+cat(sprintf("\n\n## %d.%d All pixels\n\n", sec("pca"), if (TWO_COND) 3 else 2))
+cat(sprintf("\n\n*%s randomly sampled pixels, metabolites scaled; coloured by %s.*\n\n",
+            format(PCA_MAX, big.mark = ","), if (MULTI) "condition" else "ROI type"))
+pca_pix <- NULL
+if (!is.null(pix) && length(MET_COLS)) {
+  dp <- pix %>% mutate(roi_group = ifelse(in_roi_of(annotation), roi_group_of(annotation), "outside"),
+                       cond = unname(COND[sample])) %>%
+    select(sample, cond, roi_group, all_of(MET_COLS)) %>% drop_na()
+  if (is.finite(PCA_MAX) && nrow(dp) > PCA_MAX) { set.seed(42); dp <- dp[sample(nrow(dp), PCA_MAX), ] }
+  pca_pix <- run_pca(as.matrix(dp[, MET_COLS]))
+}
+if (!is.null(pca_pix)) {
+  sc <- bind_cols(as.data.frame(pca_pix$x[, 1:2]), dp[, c("cond", "roi_group")])
+  sc$colour <- if (MULTI) sc$cond else sc$roi_group
+  v <- ve(pca_pix)
+  print(ggplot(sc, aes(PC1, PC2, colour = colour)) +
+    geom_point(size = 0.9, alpha = 0.45) +
+    scale_colour_manual(values = if (MULTI) COND_COLS else ROI_COLS, name = NULL) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+    theme_report(12) +
+    labs(x = sprintf("PC1 (%.1f%%)", v[1]), y = sprintf("PC2 (%.1f%%)", v[2]), title = "PCA | pixels"))
+} else cat("Pixel PCA could not be computed.")
+```
+
+---
+
+# `r sec('xy')`. XY scatter - metabolite pairs {.tabset .tabset-dropdown}
+
+```{r xy, results='asis', fig.width=14, fig.height=8}
+if (!XY_SCATTER) {
+  cat("\n\nOff - set `xy_scatter: true` in the report YAML to plot every metabolite against every other.\n\n")
+} else if (!is.null(pix)) {
+  for (a in MET_SORTED) {
+    d <- map_dfr(setdiff(MET_COLS, a), function(b)
+      tibble(cond = unname(COND[pix$sample]), x = pix[[a]], y = pix[[b]], other = feat_label(b)))
+    cat(sprintf("\n\n## %s\n\n", feat_label(a)))
+    print(ggplot(d, aes(x, y, colour = cond)) + geom_point(size = 0.3, alpha = 0.3) +
+            geom_smooth(method = "lm", se = FALSE, linewidth = 0.7) +
+            scale_colour_manual(values = COND_COLS, name = NULL) +
+            scale_x_log10() + scale_y_log10() + facet_wrap(~other, scales = "free_y", ncol = 8) +
+            theme_report(9) + theme(legend.position = "bottom") + labs(x = feat_label(a), y = NULL))
+    cat("\n\n")
+  }
+}
+```
+
+---
+
+# `r sec('tables')`. Result tables {.tabset}
+
+```{r dt-deps, include=FALSE}
+htmltools::tagList(datatable(data.frame(x = 1)))   # loads DT dependencies for the loop below
+```
+
+```{r tables, results='asis'}
+tbls <- list(
+  "Moran univariate"         = read_out("moran_univariate_combined.csv"),
+  "Moran BV met × met"  = read_out("moran_bivariate_desi_vs_desi_combined.csv"),
+  "Moran BV met × ROI"  = read_out("moran_bivariate_desi_vs_roi_combined.csv"),
+  "Moran BV met × cell" = read_out("moran_bivariate_desi_vs_cell_combined.csv"),
+  "Moran BV met × gene" = read_out("moran_bivariate_desi_vs_gene_combined.csv"),
+  "Spearman met × ROI"  = read_out("spearman_desi_vs_roi.csv"),
+  "Spearman met × cell" = read_out("spearman_desi_vs_cell.csv"),
+  "Spearman met × gene" = read_out("spearman_desi_vs_gene.csv"),
+  "Local Moran univariate"   = read_out("local_moran_univariate_summary.csv"))
+for (sub in c("met_met", "met_roi", "met_cell", "met_gene")) for (d in LISA_DIRS) {
+  f <- list.files(file.path(d, sub), "_summary\\.csv$", full.names = TRUE)
+  if (length(f) && is.null(tbls[[paste("Local BV summary", sub)]]))
+    tbls[[paste("Local BV summary", sub)]] <- read_out(basename(f[1]), dirname(f[1]))
+}
+tbls <- tbls[!vapply(tbls, is.null, logical(1))]
+for (nm_t in names(tbls)) {
+  d <- tbls[[nm_t]]
+  if ("x_var" %in% names(d)) {
+    d <- mutate(d, group = met_group(x_var), .after = x_var)
+    d$x_var <- feat_label(d$x_var)
+  }
+  if ("y_var" %in% names(d)) d$y_var <- feat_label(d$y_var)
+  cat(sprintf("\n\n## %s\n\n", nm_t))
+  print(htmltools::tagList(dt_table(d)))
+  cat("\n\n")
+}
+```
+
+---
+
+# `r sec('session')`. Session information
+
+```{r session}
+sessionInfo()
+```
