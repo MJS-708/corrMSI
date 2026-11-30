@@ -51,3 +51,26 @@ compartment needs to serve as a reference.
 
 The section's intro text now uses the section's own number. It had said "12.1–12.3" even in reports
 where the section has another number (11 in a one-condition report).
+
+## Shorter report text
+
+Every explanatory text in the report now gives the method in one line, what the number and colour
+mean, and at most one short example. Sections 9 and 11 were done first, then all other sections,
+including the "How to read" table. No calculation, threshold or setting changed. The LISA intro also
+says where to choose more maps (`show` in the study workbook's `pairs` sheet).
+
+## Several tile sizes (section 9) and rings around hotspots (section 11)
+
+Chosen from mock-ups drawn with real data.
+
+- **`tiles.size_um`** (µm, or `tiles.size` in pixels) takes one or several sizes. With several, each
+  subsection has one tab per size, and a new last subsection compares the 16 strongest pairs across sizes.
+  A pair with the same ρ at every size is a local link; one whose ρ grows with the tile reflects shared
+  tissue regions. Correlations rise with tile size, and large tiles are few, so their values are noisier.
+- **`hotspot.rings_um`** (e.g. `[30, 90, 300]`) splits the surroundings of each hotspot into rings out
+  from its edge: in the hotspot, then 0–30, 30–90 and 90–300 µm. "By metabolite" in the hotspot
+  neighbourhood section then shows cell types (grouped by lineage) and genes by ring, per condition,
+  as % in the ring with the difference from the whole section as colour. ROI types keep their previous
+  view. Ring widths are rounded to whole pixels, and the labels give the actual distances.
+- The cell-type lineage settings (`cell_levels.metadata`, `group_by`) are now read before the hotspot
+  section, which also groups cell types by lineage.

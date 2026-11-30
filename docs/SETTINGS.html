@@ -275,7 +275,17 @@ report chapters.</td>
 <td><code>hotspot.*</code></td>
 <td>Legacy width-filtered hotspot views later in the report. These have
 their own definition, distinct from the connected bright-pixel metrics
-below.</td>
+below. <code>hotspot.rings_um</code> (e.g. <code>[30, 90, 300]</code>)
+splits cells and genes around each hotspot into rings out from its edge
+in “Hotspot neighbourhoods”, by metabolite; unset = one
+<code>radius</code> rim.</td>
+</tr>
+<tr>
+<td><code>tiles.size</code>, <code>tiles.size_um</code></td>
+<td>“Correlations on tiles”: tile size in DESI pixels, or in µm
+(<code>size_um</code> wins). Several sizes
+(e.g. <code>size_um: [90, 300, 900]</code>) give one tab per size and a
+comparison of the strongest pairs across sizes.</td>
 </tr>
 </tbody>
 </table>

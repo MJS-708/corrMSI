@@ -59,7 +59,8 @@ These are format examples, not a mask to use. Every input pixel needs an explici
 | `stats.level` | Older descriptive chapters: `pixel`, `roi`, `patient`. Legacy `patient` is one section × compartment, not true donor aggregation. |
 | `sections.spatial_structure_only` | True ends after the explained spatial chapter; false keeps later report chapters. |
 | `metabolites.metadata`, `display_names` | Feature grouping/labels. Keep unresolved isobaric channel identities (e.g. PGE2/PGD2) explicit. |
-| `hotspot.*` | Legacy width-filtered hotspot views later in the report. These have their own definition, distinct from the connected bright-pixel metrics below. |
+| `hotspot.*` | Legacy width-filtered hotspot views later in the report. These have their own definition, distinct from the connected bright-pixel metrics below. `hotspot.rings_um` (e.g. `[30, 90, 300]`) splits cells and genes around each hotspot into rings out from its edge in "Hotspot neighbourhoods", by metabolite; unset = one `radius` rim. |
+| `tiles.size`, `tiles.size_um` | "Correlations on tiles": tile size in DESI pixels, or in µm (`size_um` wins). Several sizes (e.g. `size_um: [90, 300, 900]`) give one tab per size and a comparison of the strongest pairs across sizes. |
 
 ## Multiscale structure: `spatial_structure`
 
