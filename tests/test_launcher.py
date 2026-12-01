@@ -68,6 +68,16 @@ class LauncherTests(unittest.TestCase):
             (p/'run_manifest.json').write_text(json.dumps({'mask':{'applied':True}}))
             self.assertFalse(launch.report_errors(cfg))
 
+    def test_inference_none_is_rejected_with_a_hint(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);(p/launch.PIXELS).write_text('sample,x,y\nA,0,0\n')
+            (p/'metadata.csv').write_text('sample,bio_id,condition,sex\nA,a,Ctrl,F\n')
+            cfg={'out_dir':str(p),'design':{'sample_metadata':str(p/'metadata.csv'),'type':'unpaired'},
+                 'spatial_structure':{'inference':'none'}}
+            self.assertTrue(any('p_values: false' in e for e in launch.report_errors(cfg)))
+            cfg['spatial_structure']['inference']='biological'
+            self.assertFalse(launch.report_errors(cfg))
+
     def test_paired_metadata_cannot_use_blank_bio_ids(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'metadata.csv';p.write_text('sample,bio_id,condition,sex\nA,,Ctrl,unknown\n')

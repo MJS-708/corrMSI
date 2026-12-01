@@ -257,9 +257,11 @@ files; they do not reinterpret gene zeros as tissue.</td>
 </tr>
 <tr>
 <td><code>stats.level</code></td>
-<td>Older descriptive chapters: <code>pixel</code>, <code>roi</code>,
-<code>patient</code>. Legacy <code>patient</code> is one section ×
-compartment, not true donor aggregation.</td>
+<td>Units of the older descriptive chapters: <code>pixel</code>,
+<code>roi</code> or <code>compartment</code> (one value per section and
+compartment; the older name <code>patient</code> still works).
+Compartment units are not donors: a condition’s correlations then pool
+its sections.</td>
 </tr>
 <tr>
 <td><code>sections.spatial_structure_only</code></td>
@@ -273,12 +275,23 @@ report chapters.</td>
 </tr>
 <tr>
 <td><code>hotspot.*</code></td>
-<td>Legacy width-filtered hotspot views later in the report. These have
-their own definition, distinct from the connected bright-pixel metrics
-below. <code>hotspot.rings_um</code> (e.g. <code>[30, 90, 300]</code>)
-splits cells and genes around each hotspot into rings out from its edge
-in “Hotspot neighbourhoods”, by metabolite; unset = one
-<code>radius</code> rim.</td>
+<td>Hotspots of the “Hotspots and bright regions” and “Hotspot
+neighbourhoods” sections (the spatial-structure chapter’s bright patches
+are defined separately). <code>rule: area</code> (default): patches
+seeded by the top <code>1 - quantile</code> of the pixels with signal,
+grown into touching pixels above <code>grow_quantile</code> (0.8) of
+those pixels, at least <code>min_width_um</code>² (or
+<code>min_area_mm2</code> if larger) in area; <code>rule: width</code>
+keeps the older square-block opening. <code>gate_shuffles</code> (19; 0
+= off): a section’s hotspot is kept only if larger than in every shuffle
+of its values, otherwise the section has no hotspot for that metabolite.
+<code>reference: anatomy</code> (default): cells and genes near a
+hotspot are compared with the section’s own mix at the same distance
+from each ROI type; <code>section</code> = the whole section.
+<code>rings_um</code> (e.g. <code>[30, 90, 300]</code>) splits cells and
+genes into rings out from the hotspot edge; unset = one
+<code>radius</code> rim. Condition values are the mean of the
+sections.</td>
 </tr>
 <tr>
 <td><code>tiles.size</code>, <code>tiles.size_um</code></td>
@@ -375,7 +388,8 @@ section mean equals global I.</td>
 <code>biological</code> averages selected units within section then
 sections within animal/donor; paired t or unpaired treatment + optional
 sex with HC3 uncertainty. <code>selected_units</code> assumes
-independent selected points and is exploratory.</td>
+independent selected points and is exploratory. (<code>none</code> was
+removed: use <code>p_values: false</code>.)</td>
 </tr>
 <tr>
 <td><code>adjust_sex</code></td>
@@ -387,6 +401,18 @@ adjustment.</td>
 <td><code>detection_thresholds</code></td>
 <td>Calibrated per-feature detection thresholds. Missing extent is shown
 as unavailable.</td>
+</tr>
+<tr>
+<td><code>detection_check</code>, <code>detection_sims</code>,
+<code>detection_seed</code></td>
+<td>True, 20, 1. With two conditions, the higher-signal condition’s
+sections are re-simulated at the other condition’s mean signal,
+pixel-to-pixel noise and detection floor, and Moran’s I is recomputed
+(“Detection check” in the treatment-by-band subsection,
+<code>detection.csv</code>). A change that vanishes after matching
+follows abundance, not layout. All of the other condition’s
+pixel-to-pixel variation counts as noise, so the check leans towards
+“explained by abundance”.</td>
 </tr>
 <tr>
 <td><code>patch_quantile</code></td>

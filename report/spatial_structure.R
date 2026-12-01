@@ -32,7 +32,8 @@ ss_settings <- function(config = list()) {
     min_pixels = 20L, pixel_display_max = 1500L, pixel_export_max = 5000L,
     roi_column = "annotation", outside_labels = c("", "outside", "outside ROIs", "none", "NA"),
     roi_exclude_regex = NULL, plot_features = NULL, map_features = NULL, map_max_samples = 6L,
-    output_dir = NULL, max_grid_cells = 2000000L, max_fft_cells = 16777216L)
+    output_dir = NULL, max_grid_cells = 2000000L, max_fft_cells = 16777216L,
+    detection_check = TRUE, detection_sims = 20L, detection_seed = 1L)
   z <- utils::modifyList(defaults, config, keep.null = TRUE)
   # YAML vectors can arrive as lists; scalar strings must remain scalar.
   z$breaks_um <- as.numeric(unlist(z$breaks_um))
@@ -276,7 +277,7 @@ ss_analyse <- function(pixels, features, metadata, config = list()) {
   for (f in features) if (!is.numeric(pixels[[f]])) stop("Non-numeric feature: ", f)
   if (is.null(s$reference)) s$reference <- unique(metadata$condition)[1]
   if (is.null(s$treatment)) s$treatment <- setdiff(unique(metadata$condition), s$reference)[1]
-  profiles <- metrics <- maps <- units <- qc <- list(); k <- 0L; m <- 0L; u <- 0L; v <- 0L
+  profiles <- metrics <- maps <- units <- qc <- store <- list(); k <- 0L; m <- 0L; u <- 0L; v <- 0L
   for (sample in unique(as.character(pixels$sample))) {
     raw <- pixels[as.character(pixels$sample) == sample, , drop = FALSE]
     meta <- metadata[metadata$sample == sample, , drop = FALSE]
@@ -289,6 +290,8 @@ ss_analyse <- function(pixels, features, metadata, config = list()) {
     if (!nrow(d)) stop("No pixels retained by common-grid coverage for ", sample)
     fullgrid <- ss_grid(d, pitch, s$max_grid_cells,
       source_steps = if (!is.null(s$common_grid_um) && s$common_grid_um > native) c(1, 1) else s$coordinate_step)
+    if (isTRUE(s$detection_check)) store[[sample]] <- list(d = d[, features, drop = FALSE], g = fullgrid,
+      sample = sample, bio_id = as.character(meta$bio_id), condition = as.character(meta$condition))
     # Whole-section metrics are always retained, independently of the selected replicate view.
     groups <- list(section = seq_len(nrow(d)))
     if (s$replicate_level == "roi") {
@@ -375,7 +378,122 @@ ss_analyse <- function(pixels, features, metadata, config = list()) {
                  maps = ss_bind(maps), units = allunits, qc = ss_bind(qc))
   result$biological_values <- ss_biological_values(allunits)
   result$contrasts <- ss_contrasts(result, metadata)
+  result$detection <- if (isTRUE(s$detection_check)) ss_detection(store, features, s) else data.frame()
   result
+}
+
+# ---- Detection check: is a change in Moran's I more than a change in abundance? ----------
+# Moran's I ignores a pure intensity multiplier, but not noise and a detection floor: a weak map
+# near the floor is speckle (low I) and the same layout at higher abundance is smooth (high I).
+# For each feature, sections of the higher-abundance condition are re-simulated at the other
+# condition's mean signal, noise level and detection floor, and I is recomputed. Noise = the
+# other condition's pixel-to-pixel variation (all of it, so real fine speckle counts as noise:
+# the check leans towards "explained by abundance"). Descriptive sensitivity check, not a test.
+# (Leaving out undetected pixels is no substitute: it keeps the low-abundance condition's noisy
+# floor values and can enlarge an abundance-driven change.)
+ss_floor <- function(v) {
+  p <- v[is.finite(v) & v > 0]
+  if (length(p) < 10) NA_real_ else as.numeric(stats::quantile(p, 0.01, names = FALSE))
+}
+ss_noise_sd <- function(values, grid, plan8) {
+  # robust SD of (pixel - mean of its detected 8 neighbours), corrected for the neighbours' own noise
+  det <- is.finite(values) & values > 0
+  if (sum(det) < 10) return(NA_real_)
+  M <- F <- matrix(0, grid$nx, grid$ny)
+  M[grid$index[det]] <- 1; F[grid$index[det]] <- values[det]
+  cnt <- round(ss_convolve(M, plan8)[grid$index]); sm <- ss_convolve(F, plan8)[grid$index]
+  ok <- det & cnt >= 4
+  if (sum(ok) < 10) return(NA_real_)
+  stats::mad(values[ok] - sm[ok] / cnt[ok]) / sqrt(1 + 1 / mean(cnt[ok]))
+}
+ss_detection <- function(store, features, s) {
+  ref <- s$reference; trt <- s$treatment
+  if (!length(store) || is.null(trt) || is.na(trt)) return(data.frame())
+  conds <- vapply(store, function(x) x$condition, character(1))
+  if (!any(conds == ref) || !any(conds == trt)) return(data.frame())
+  bands <- seq_len(length(s$breaks_um) - 1L)
+  lower <- if (s$distance_mode == "annulus") s$breaks_um[bands] else rep(0, length(bands))
+  prep <- lapply(store, function(x) {
+    x$plans <- lapply(bands, function(b) ss_fft_plan(x$g, lower[b], s$breaks_um[b + 1], s$distance_mode, s$max_fft_cells))
+    plan8 <- ss_fft_plan(x$g, 0, 1.5 * x$g$pitch, "cumulative", s$max_fft_cells)
+    x$stats <- lapply(stats::setNames(features, features), function(f) {
+      v <- as.numeric(x$d[[f]]); fin <- is.finite(v)
+      list(mean = if (any(fin)) mean(v[fin]) else NA_real_, floor = ss_floor(v),
+           noise = ss_noise_sd(v, x$g, plan8), cover = if (any(fin)) mean(v[fin] > 0) else NA_real_)
+    })
+    x
+  })
+  # reproducible simulations without changing the caller's random stream
+  if (exists(".Random.seed", envir = globalenv(), inherits = FALSE)) {
+    old_seed <- get(".Random.seed", envir = globalenv(), inherits = FALSE)
+    on.exit(assign(".Random.seed", old_seed, envir = globalenv()), add = TRUE)
+  } else on.exit(if (exists(".Random.seed", envir = globalenv(), inherits = FALSE)) rm(".Random.seed", envir = globalenv()), add = TRUE)
+  set.seed(s$detection_seed)
+  sims <- max(1L, as.integer(s$detection_sims))
+  out <- list()
+  for (f in features) {
+    means <- vapply(prep, function(x) x$stats[[f]]$mean, numeric(1))
+    m_ref <- mean(means[conds == ref], na.rm = TRUE); m_trt <- mean(means[conds == trt], na.rm = TRUE)
+    if (!is.finite(m_ref) || !is.finite(m_trt)) next
+    high <- if (m_trt >= m_ref) trt else ref; low <- if (high == trt) ref else trt
+    for (j in seq_along(prep)) {
+      x <- prep[[j]]; st <- x$stats[[f]]; v <- as.numeric(x$d[[f]]); fin <- is.finite(v)
+      obs <- vapply(bands, function(b) ss_moran(v, x$g, x$plans[[b]], s$min_pixels)$I, numeric(1))
+      matched <- obs; simulated <- FALSE; fct <- NA_real_; add <- NA_real_; tfloor <- NA_real_; mcover <- st$cover
+      if (x$condition == high) {
+        # target: the same donor's other-condition sections (paired) or every section of the other condition
+        tgt <- which(conds == low & (s$design != "paired" | vapply(prep, function(y) identical(y$bio_id, x$bio_id), logical(1))))
+        if (length(tgt)) {
+          tm <- mean(vapply(prep[tgt], function(y) y$stats[[f]]$mean, numeric(1)), na.rm = TRUE)
+          tfloor <- stats::median(vapply(prep[tgt], function(y) y$stats[[f]]$floor, numeric(1)), na.rm = TRUE)
+          tnoise <- mean(vapply(prep[tgt], function(y) y$stats[[f]]$noise, numeric(1)), na.rm = TRUE)
+          fct <- tm / st$mean
+          if (is.finite(fct) && fct > 0 && fct < 1 && is.finite(tfloor)) {
+            add <- sqrt(max(0, (if (is.finite(tnoise)) tnoise else 0)^2 - (fct * (if (is.finite(st$noise)) st$noise else 0))^2))
+            acc <- matrix(NA_real_, sims, length(bands)); cov <- numeric(sims)
+            for (r in seq_len(sims)) {
+              z <- fct * v; z[fin] <- z[fin] + stats::rnorm(sum(fin), 0, add)
+              z[fin & z < tfloor] <- 0
+              for (b in bands) acc[r, b] <- ss_moran(z, x$g, x$plans[[b]], s$min_pixels)$I
+              cov[r] <- mean(z[fin] > 0)
+            }
+            matched <- colMeans(acc, na.rm = TRUE); simulated <- TRUE; mcover <- mean(cov)
+          }
+        }
+      }
+      out[[length(out) + 1L]] <- data.frame(sample = x$sample, bio_id = x$bio_id, condition = x$condition, feature = f,
+        lower_um = lower, upper_um = s$breaks_um[bands + 1], I_observed = obs,
+        I_abundance_matched = matched, simulated = simulated, high_condition = high, scale_factor = fct,
+        noise_added_sd = add, target_floor = tfloor, above_zero_observed = st$cover, above_zero_matched = mcover,
+        n_simulations = if (simulated) sims else 0L)
+    }
+  }
+  ss_bind(out)
+}
+# Condition differences of the three views, by feature and band: donors/animals first (equal
+# section weights), then the treatment - reference difference (paired: per donor, then the mean).
+ss_detection_summary <- function(result) {
+  d <- result$detection; s <- result$settings
+  if (is.null(d) || !nrow(d)) return(data.frame())
+  d$id <- ifelse(is.na(d$bio_id) | !nzchar(d$bio_id), paste0("section:", d$sample), d$bio_id)
+  b <- d |> dplyr::group_by(feature, lower_um, upper_um, id, condition, high_condition) |>
+    dplyr::summarise(dplyr::across(c(I_observed, I_abundance_matched), ss_mean), .groups = "drop")
+  views <- c(observed = "I_observed", abundance_matched = "I_abundance_matched")
+  one <- function(z) {
+    r <- z[z$condition == s$reference, ]; t <- z[z$condition == s$treatment, ]
+    if (s$design == "paired") {
+      p <- merge(r, t, by = "id", suffixes = c("_r", "_t"))
+      vals <- vapply(views, function(v) ss_mean(p[[paste0(v, "_t")]] - p[[paste0(v, "_r")]]), numeric(1)); n <- nrow(p)
+    } else {
+      vals <- vapply(views, function(v) ss_mean(t[[v]]) - ss_mean(r[[v]]), numeric(1)); n <- min(nrow(r), nrow(t))
+    }
+    data.frame(t(vals), n = n)
+  }
+  keys <- unique(b[c("feature", "lower_um", "upper_um", "high_condition")])
+  ss_bind(lapply(seq_len(nrow(keys)), function(i) {
+    z <- merge(b, keys[i, , drop = FALSE])
+    cbind(keys[i, , drop = FALSE], one(z))
+  }))
 }
 
 ss_biological_values <- function(units) {
@@ -394,8 +512,9 @@ ss_fit <- function(d, settings, biological = TRUE) {
   ref <- settings$reference; trt <- settings$treatment
   d <- d[is.finite(d$value) & d$condition %in% c(ref, trt), , drop = FALSE]
   n0 <- sum(d$condition == ref, na.rm = TRUE); n1 <- sum(d$condition == trt, na.rm = TRUE)
-  nb0 <- length(unique(d$bio_id[d$condition == ref & !is.na(d$bio_id) & nzchar(d$bio_id)]))
-  nb1 <- length(unique(d$bio_id[d$condition == trt & !is.na(d$bio_id) & nzchar(d$bio_id)]))
+  # which(): a missing treatment (one-condition report) gives NA comparisons, which must count as no IDs
+  nb0 <- length(unique(d$bio_id[which(d$condition == ref & !is.na(d$bio_id) & nzchar(d$bio_id))]))
+  nb1 <- length(unique(d$bio_id[which(d$condition == trt & !is.na(d$bio_id) & nzchar(d$bio_id))]))
   ans <- data.frame(estimate = NA_real_, conf_low = NA_real_, conf_high = NA_real_, p = NA_real_, df = NA_real_,
     n_control_units = n0, n_treated_units = n1, n_control_bio = nb0, n_treated_bio = nb1,
     n_pairs = NA_integer_, method = "none", test_status = "insufficient_units")
@@ -472,7 +591,7 @@ ss_contrasts <- function(result, metadata) {
              if (!comparable) "different_pixel_support_choose_common_grid",
              if (s$design == "unpaired" && isTRUE(s$adjust_sex) &&
                  any(is.na(metadata$sex) | !nzchar(metadata$sex) | tolower(metadata$sex) %in% c("unknown", "na", "unverified"))) "sex_missing_for_adjustment",
-             if (is.null(s$p_values) && s$inference == "none") "inference_disabled")
+             if (s$inference == "none") "inference_disabled")
   keys <- c("feature", "metric", "lower_um", "upper_um")
   groups <- dplyr::group_split(dplyr::group_by(d, dplyr::across(dplyr::all_of(keys))), .keep = TRUE)
   out <- lapply(groups, function(z) {
@@ -498,8 +617,8 @@ ss_contrasts <- function(result, metadata) {
 
 ss_write <- function(result, directory, provenance = list()) {
   dir.create(directory, recursive = TRUE, showWarnings = FALSE)
-  for (key in c("profiles", "metrics", "biological_values", "contrasts", "qc"))
-    utils::write.csv(result[[key]], file.path(directory, paste0(key, ".csv")), row.names = FALSE, na = "")
+  for (key in c("profiles", "metrics", "biological_values", "contrasts", "qc", "detection"))
+    if (!is.null(result[[key]])) utils::write.csv(result[[key]], file.path(directory, paste0(key, ".csv")), row.names = FALSE, na = "")
   units <- result$units
   if (nrow(units) && result$settings$replicate_level == "pixel" && !is.null(result$settings$pixel_export_max)) {
     units <- units |>
@@ -657,6 +776,15 @@ ss_structure_plot <- function(result) {
       title = "Concentration and connectedness of bright regions", subtitle = "One dot per section; continuous descriptions, with no automatic diffuse/focal labels")
 }
 
+# Colour-bar ticks evenly spaced on a square-root scale (default breaks crowd at the top)
+ss_sqrt_breaks <- function(limits) {
+  limits <- pmax(as.numeric(limits), 0)
+  if (!all(is.finite(limits)) || diff(limits) <= 0) return(limits[1])
+  b <- pretty(sqrt(limits), n = 4)^2
+  b[b >= limits[1] - 1e-9 * limits[2] & b <= limits[2] * (1 + 1e-9)]
+}
+ss_num_label <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE, drop0trailing = TRUE)
+
 ss_map_plots <- function(result) {
   d <- result$maps
   if (!nrow(d)) return(list())
@@ -665,7 +793,8 @@ ss_map_plots <- function(result) {
       ss_theme(), ggplot2::theme(axis.text = ggplot2::element_blank(), axis.ticks = ggplot2::element_blank()),
       ggplot2::labs(x = "µm", y = "µm"))
     raw <- ggplot2::ggplot(z, ggplot2::aes(x_um, y_um, fill = signal)) + common +
-      ggplot2::scale_fill_viridis_c(na.value = "white", trans = "sqrt") +
+      ggplot2::scale_fill_viridis_c(na.value = "white", trans = "sqrt", breaks = ss_sqrt_breaks, labels = ss_num_label,
+        guide = ggplot2::guide_colourbar(theme = ggplot2::theme(legend.key.width = grid::unit(14, "lines")))) +
       ggplot2::labs(title = paste(unique(z$feature), "— signal"), subtitle = "Shared scale across sections; square-root colour transformation; no smoothing", fill = "Signal")
     patch <- ggplot2::ggplot(z, ggplot2::aes(x_um, y_um, fill = factor(bright_patch, levels = c(0, 1)))) + common +
       ggplot2::scale_fill_manual(values = c("#eeeeee", "#d85828"), labels = c("Other tissue", "Bright patch"), drop = FALSE, na.value = "white") +

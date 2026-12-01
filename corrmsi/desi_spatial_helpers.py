@@ -2133,11 +2133,49 @@ def _median_spacing(xy: np.ndarray) -> float:
     return float(np.median(cKDTree(xy).query(xy, k=2)[0][:, 1]))
 
 
+def _lattice_index(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    """Integer lattice indices of a section's pixels from its own raw grid x/y (axis-aligned there)."""
+    xy = df[["x", "y"]].to_numpy(float)
+    step = _median_spacing(xy)
+    if not np.isfinite(step) or step <= 0:
+        step = 1.0
+    return (np.rint((xy[:, 0] - xy[:, 0].min()) / step).astype(int),
+            np.rint((xy[:, 1] - xy[:, 1].min()) / step).astype(int))
+
+
+def merge_shift_check(ix: np.ndarray, iy: np.ndarray, a: np.ndarray, b: np.ndarray, max_shift: int = 3) -> dict:
+    """Displacement of footprint b relative to footprint a on one lattice (best Jaccard overlap).
+
+    a, b: boolean per pixel (e.g. "any signal" in each acquisition). With good registration the
+    overlap peaks at (0, 0); otherwise (dx, dy) estimates how far b sits from a, in pixels.
+    """
+    a = np.asarray(a, bool); b = np.asarray(b, bool)
+    out = {"shift_dx_px": np.nan, "shift_dy_px": np.nan, "overlap_at_zero": np.nan, "overlap_best": np.nan}
+    if not a.any() or not b.any():
+        return out
+    pa = set(zip(ix[a].tolist(), iy[a].tolist()))
+    pb = list(zip(ix[b].tolist(), iy[b].tolist()))
+    best = (-1.0, 0, 0)
+    for dx in range(-max_shift, max_shift + 1):
+        for dy in range(-max_shift, max_shift + 1):
+            sb = {(x + dx, y + dy) for x, y in pb}
+            j = len(pa & sb) / len(pa | sb)
+            if dx == 0 and dy == 0:
+                out["overlap_at_zero"] = j
+            # ties go to the smaller shift, so a flat optimum reports (0, 0)
+            if j > best[0] + 1e-12 or (abs(j - best[0]) <= 1e-12 and abs(dx) + abs(dy) < abs(best[1]) + abs(best[2])):
+                best = (j, dx, dy)
+    # moving b by (dx, dy) aligns it, so b sits at (-dx, -dy) from a (0 + 0 keeps a plain zero)
+    out.update(shift_dx_px=0 - best[1], shift_dy_px=0 - best[2], overlap_best=best[0])
+    return out
+
+
 def merge_pixel_tables(
     tables: Sequence[Tuple[str, pd.DataFrame]],
     join: str = "inner",
     decimals: int = 3,
     allow_raw_lattice: bool = False,
+    qc: Optional[list] = None,
 ) -> pd.DataFrame:
     """Merge pixel tables from separate acquisitions of one tissue (e.g. DESI neg + pos).
 
@@ -2158,6 +2196,11 @@ def merge_pixel_tables(
 
     join is "inner" (keep pixels present in every acquisition) or "left" (keep
     all primary pixels, NaN elsewhere).
+
+    qc: optional list; one dict per sample and secondary acquisition is appended with the
+    matched coverage both ways, pixels averaged per primary pixel, the centre offset of the
+    matches (lattice phase, not a landmark registration error) and the best integer shift of
+    the secondary's signal footprint against the primary's (see merge_shift_check).
     """
     if not tables:
         raise ValueError("merge_pixel_tables: no tables given")
@@ -2199,12 +2242,34 @@ def merge_pixel_tables(
                     agg = vals.groupby(level=0).mean()
                     per = np.bincount(i[ok], minlength=len(P))
                     how = f"{per[per > 0].mean():.1f} {name} pixels averaged per pixel"
+                    sec_matched, prim_covered = float(ok.mean()), float((per > 0).mean())
+                    per_pixel = float(per[per > 0].mean()) if (per > 0).any() else np.nan
+                    offset = d[ok] / sp_p
                 else:
                     d, i = cKDTree(sxy).query(pxy)
                     ok = d <= 0.75 * sp_s
                     agg = S.iloc[i[ok]][val_cols].copy()
                     agg.index = P.index[ok]
                     how = f"nearest {name} pixel"
+                    prim_covered = float(ok.mean())
+                    sec_matched = float(len(np.unique(i[ok])) / len(S)) if len(S) else np.nan
+                    per_pixel, offset = np.nan, d[ok] / sp_s
+                if qc is not None:
+                    pvals = [c for c in P.columns if c not in meta_cols]
+                    a = (P[pvals].fillna(0).to_numpy(float) > 0).any(axis=1) if pvals else np.zeros(len(P), bool)
+                    b = np.zeros(len(P), bool)
+                    if len(agg):
+                        hit = (agg[val_cols].fillna(0).to_numpy(float) > 0).any(axis=1)
+                        b[P.index.get_indexer(agg.index[hit])] = True
+                    ix, iy = _lattice_index(P)
+                    qc.append({"sample": s, "acquisition": name, "primary_pixels": int(len(P)),
+                               "acquisition_pixels": int(len(S)), "pitch_ratio": float(sp_s / sp_p),
+                               "acquisition_matched_fraction": sec_matched,
+                               "primary_covered_fraction": prim_covered,
+                               "pixels_per_primary_pixel": per_pixel,
+                               "centre_offset_median_px": float(np.median(offset)) if len(offset) else np.nan,
+                               "centre_offset_p95_px": float(np.quantile(offset, 0.95)) if len(offset) else np.nan,
+                               **merge_shift_check(ix, iy, a, b)})
                 pieces.append(agg)
                 print(f"[merge] '{name}' {s}: pixel spacing primary {sp_p:.1f} vs {name} {sp_s:.1f} "
                       f"(shared units); {len(agg):,}/{len(P):,} primary pixels matched, {how}")

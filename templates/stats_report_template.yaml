@@ -76,7 +76,7 @@ tissue:
 genes:
   no_cells: na             # requires actual QC__n_cells; zero panel counts are not absence of cells
 
-stats:
+  level: compartment       # descriptive units: one value per section and compartment (pixel | roi | compartment; older name: patient)
   level: patient           # descriptive units: one value per SECTION and compartment
   outside_roi_block: auto  # for descriptive ROI-level summaries; outside tissue is not assumed parenchyma
 
@@ -113,9 +113,15 @@ tiles:
   min_cells: 3           # tiles with fewer cells get no cell-type share
 
 hotspot:
-  quantile: 0.90           # top 10% of a metabolite's pixels within each section...
-  min_width_um: null        # ...forming patches at least this wide in both directions (null = 2 pixels)
-  min_area_mm2: 0          # optional extra minimum patch area
+  rule: area               # area: patches seeded by the top pixels and grown into touching bright ones;
+                           # width: older rule (solid square blocks only, drops thin hotspots)
+  quantile: 0.90           # seeds = top 10% of the pixels with signal, within each section
+  grow_quantile: 0.80      # patches grow into touching pixels above this quantile
+  min_width_um: null       # minimum patch = this width squared (null = 2 pixels); width rule: block width
+  min_area_mm2: 0          # optional larger minimum patch area
+  gate_shuffles: 19        # keep a hotspot only if larger than in each of N shuffles of the section's values; 0 = off
+  reference: anatomy       # neighbourhoods: compare with the section's own mix at the same distance from
+                           # each ROI type (anatomy) or with the whole section (section)
   roi_rings_um: [200, 500]  # section 1: zones around each ROI type for 'hotspots relative to anatomy'
   radius: 1              # "nearby" = hotspot pixels + pixels within this many grid units
   rings_um: null         # e.g. [30, 90, 300]: hotspot neighbourhoods by metabolite show cells and genes in rings
@@ -129,7 +135,8 @@ xy_scatter: false        # every metabolite against every other - slow and large
 # Spatial structure: full physical-distance profiles + direct treatment differences.
 # donor = biological replicate (mouse or human); roi = each annotated polygon;
 # pixel = local spatial-order contributions, not a global I for each pixel.
-# inference: biological (default) | selected_units (assumes independent, exploratory) | none.
+# inference: how p-values are computed - biological (default) | selected_units (assumes
+#   independent points, exploratory). Whether they are shown is p_values (top of this file).
 # Annulus uses successive distance bands; cumulative uses all neighbours up to a radius.
 # pixel_size_by_sample: {section_1: 33, section_2: 40} overrides pixel_size_um.
 # Native pitch falls back ONLY to the declared pipeline physical_pixel_size_um.
@@ -167,6 +174,8 @@ spatial_structure:
   patch_connectivity: 8
   min_patch_area_um2: 0
   min_pixels: 20
+  detection_check: true    # two conditions: Moran's I change vs the change expected from abundance alone
+  detection_sims: 20
   pixel_display_max: 1500
   pixel_export_max: 5000
   plot_features: null

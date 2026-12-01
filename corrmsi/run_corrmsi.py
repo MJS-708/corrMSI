@@ -198,6 +198,8 @@ def report_errors(cfg):
     errors.extend(e for e in meta_errors if "biological IDs" not in e or "paired report" in e)
     if str(get(cfg, "tissue.mask", "none")).lower() != "none":
         errors.append("report-side tissue masks are disabled; mask upstream and set tissue.mask: none")
+    if str(get(cfg, "spatial_structure.inference", "biological")).lower() == "none":
+        errors.append("spatial_structure.inference: none was removed; set p_values: false to hide p-values")
     if get(cfg, "spatial_structure.input_mask_verified", False) and out:
         manifest_path = Path(out) / "run_manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig")) if manifest_path.is_file() else {}
@@ -345,6 +347,7 @@ def run_tests(args, env):
             ("pipeline_smoke", [sys.executable, REPO / "tests/smoke_pipeline.py"]),
             ("cells_multisection_smoke", [sys.executable, REPO / "tests/smoke_cells_multisection.py"]),
             ("spatial_structure", [args.rscript, REPO / "tests/test_spatial_structure.R"]),
+            ("hotspots", [args.rscript, REPO / "tests/test_hotspots.R"]),
             ("reading_guide", [args.rscript, REPO / "tests/test_reading_guide.R"]),
             ("report_smoke", [args.rscript, REPO / "tests/smoke_report.R"])]:
         execute(command, run / (label + ".log"), env)
@@ -362,7 +365,8 @@ def main(argv=None):
     parser.add_argument("--output-root", help="tests: where test outputs go (default .test-output)")
     parser.add_argument("--rscript", default=os.environ.get("CORRMSI_RSCRIPT", shutil.which("Rscript") or "C:/R/R-4.6.2/bin/Rscript.exe"))
     parser.add_argument("--replicate-level", choices=["donor", "roi", "pixel"])
-    parser.add_argument("--inference", choices=["biological", "selected_units", "none"])
+    parser.add_argument("--inference", choices=["biological", "selected_units"],
+                        help="how p-values are computed; p_values in the stats-report YAML decides whether")
     args = parser.parse_args(argv)
     env = configure_environment()
     installed = versions()

@@ -142,6 +142,13 @@ local({
   sw_on <- noqc; sw_on$settings$physical_scale_verified <- FALSE; sw_on$settings$p_values <- TRUE
   sw_on$contrasts <- ss_contrasts(sw_on,meta)
   check("p_values TRUE replaces the mask and scale gates", close(subset(sw_on$contrasts,metric=="moran_I")$p,subset(donor$contrasts,metric=="moran_I")$p))
+  none_switch <- sw_on; none_switch$settings$inference <- "none"
+  none_switch$contrasts <- ss_contrasts(none_switch,meta)
+  check("inference none stays disabled when p_values TRUE", all(is.na(none_switch$contrasts$p)) && all(is.na(none_switch$contrasts$conf_low)))
+  single_settings <- donor$settings; single_settings$treatment <- NA_character_
+  single_values <- subset(donor$biological_values, condition == donor$settings$reference & metric == "moran_I" & upper_um == 150)
+  single_count <- ss_fit(single_values,single_settings)
+  check("missing treatment does not count an NA biological replicate", single_count$n_control_bio == 3 && single_count$n_treated_bio == 0 && single_count$n_treated_units == 0)
   sw_off <- donor; sw_off$settings$p_values <- FALSE; sw_off$contrasts <- ss_contrasts(sw_off,meta)
   check("p_values FALSE hides p and intervals", all(is.na(sw_off$contrasts$p)) && all(is.na(sw_off$contrasts$conf_low)) &&
     all(grepl("p_values_off",sw_off$contrasts$test_status)) && all(is.finite(subset(sw_off$contrasts,metric=="moran_I")$estimate)))
@@ -150,6 +157,42 @@ local({
   missing_id <- meta; missing_id$bio_id[1] <- NA
   blocked <- ss_contrasts(donor,missing_id)
   check("missing biological identity blocks inferential claims", all(is.na(blocked$p)) && all(grepl("biological_ids_unverified",blocked$test_status)))
+  # Detection check: the same layout at 6x the abundance, with the same noise and detection floor,
+  # raises I; re-simulated at control abundance the change should mostly vanish. A different layout
+  # at the same abundance must keep its change.
+  dl <- expand.grid(x = 0:29, y = 0:29)
+  bump <- exp(-((dl$x - 15)^2 + (dl$y - 14)^2) / 60) + 0.6 * exp(-((dl$x - 6)^2 + (dl$y - 23)^2) / 18)
+  floor_at <- function(v, t) { v[v < t] <- 0; v }
+  dmeta <- data.frame(sample = paste0("q", 1:4), bio_id = paste0("a", 1:4), condition = c("Ctrl", "Ctrl", "Treated", "Treated"), sex = "F")
+  mk <- function(level, layout) ss_bind(lapply(1:4, function(j) {
+    z <- dl; z$sample <- dmeta$sample[j]
+    base <- if (dmeta$condition[j] == "Ctrl") layout$ctrl else layout$trt
+    z$m <- floor_at(level[[dmeta$condition[j]]] * base + rnorm(nrow(z), 0, 0.15), 0.3); z
+  }))
+  dcfg <- list(pixel_size_um = 100, breaks_um = c(0, 150, 300), primary_upper_um = 300, design = "unpaired",
+               reference = "Ctrl", treatment = "Treated", min_pixels = 10, detection_sims = 8L)
+  set.seed(5)
+  abund <- ss_analyse(mk(list(Ctrl = 1, Treated = 6), list(ctrl = bump, trt = bump)), "m", dmeta, dcfg)
+  sa <- subset(ss_detection_summary(abund), upper_um == 300)
+  check("detection check: abundance alone raises observed I", sa$observed > 0.1 && sa$high_condition == "Treated")
+  check("detection check: matching abundance removes most of that change", abs(sa$abundance_matched) < 0.5 * sa$observed)
+  check("detection check: simulated sections reach about the control detection coverage",
+    with(subset(abund$detection, simulated & upper_um == 300), all(above_zero_matched < above_zero_observed)))
+  shuffled <- sample(bump)
+  layout <- ss_analyse(mk(list(Ctrl = 3, Treated = 3), list(ctrl = shuffled, trt = bump)), "m", dmeta, dcfg)
+  sl <- subset(ss_detection_summary(layout), upper_um == 300)
+  check("detection check: a different layout at equal abundance keeps most of its change",
+    sl$observed > 0.2 && sl$abundance_matched > 0.5 * sl$observed)
+  rng_px <- mk(list(Ctrl = 1, Treated = 6), list(ctrl = bump, trt = bump))
+  before <- .Random.seed; invisible(ss_analyse(rng_px, "m", dmeta, dcfg))
+  check("detection check leaves the caller's random stream alone", identical(before, .Random.seed))
+  pmeta <- transform(dmeta, bio_id = c("a1", "a2", "a1", "a2")); pcfg <- utils::modifyList(dcfg, list(design = "paired"))
+  set.seed(6)
+  paired_abund <- ss_analyse(mk(list(Ctrl = 1, Treated = 6), list(ctrl = bump, trt = bump)), "m", pmeta, pcfg)
+  sp <- subset(ss_detection_summary(paired_abund), upper_um == 300)
+  check("detection check: paired designs match each donor to its own control", sp$n == 2 && abs(sp$abundance_matched) < 0.5 * sp$observed)
+  check("detection check can be switched off", nrow(ss_analyse(mk(list(Ctrl = 1, Treated = 6), list(ctrl = bump, trt = bump)), "m", dmeta,
+    utils::modifyList(dcfg, list(detection_check = FALSE)))$detection) == 0)
   # Exercise plot construction and rendering, not just formula parsing.
   out <- file.path(Sys.getenv("CORRMSI_TEST_OUTPUT", file.path(root,".test-output")),"spatial_structure")
   dir.create(out,recursive=TRUE,showWarnings=FALSE)

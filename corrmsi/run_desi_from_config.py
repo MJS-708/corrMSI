@@ -435,6 +435,7 @@ def run_from_yaml(config_path: str) -> None:
         return pd.concat(parts, axis=0, ignore_index=False)
 
     desi_source = {}   # metabolite column -> acquisition name (written to desi_features.csv)
+    merge_qc = []      # per sample and merged acquisition: coverage and footprint shift (merge_qc.csv)
     if merge_enabled:
         if len(merge_acqs) < 2:
             raise ValueError(
@@ -457,7 +458,13 @@ def run_from_yaml(config_path: str) -> None:
                 # primary: its obs_names survive, so ROI annotation must use its table
                 desi_table = t_found[0]
             built.append((nm, _pixels_for(t_found[0], g_found, g_suf, with_cs=True)))
-        pixels = merge_pixel_tables(built, join=merge_join)
+        pixels = merge_pixel_tables(built, join=merge_join, qc=merge_qc)
+        if merge_qc:
+            pd.DataFrame(merge_qc).to_csv(os.path.join(out_dir, "merge_qc.csv"), index=False)
+            for r in merge_qc:
+                print(f"[merge QC] {r['sample']} '{r['acquisition']}': {100 * r['acquisition_matched_fraction']:.0f}% of its pixels "
+                      f"matched, {100 * r['primary_covered_fraction']:.0f}% of primary pixels covered, best footprint shift "
+                      f"({r['shift_dx_px']}, {r['shift_dy_px']}) px")
         _meta = {"x", "y", "sample", "obs_name", "Pixel_num", "pixel_id", "_xt", "_yt"}
         for nm_acq, df_acq in built:
             for c in df_acq.columns:
@@ -1381,7 +1388,8 @@ def run_from_yaml(config_path: str) -> None:
         **{k: v for k, v in meta.items() if k != "zarr_path"}, weights_type=wtype, knn_k=knn_k, threshold_multiplier=thr_mult,
         local_p_source=local_p_source, local_fdr_family="pixels per sample and feature/pair",
         permutation_tail_rule="doubled_min_tail" if moran_two_tailed else "esda_min_tail",
-        spatial_inference_scope="random-label map null; not an animal-level treatment test")
+        spatial_inference_scope="random-label map null; not an animal-level treatment test",
+        merge_qc=merge_qc or None)
 
 
 if __name__ == "__main__":

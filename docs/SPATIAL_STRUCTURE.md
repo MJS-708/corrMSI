@@ -7,7 +7,7 @@ The first numbered chapter of `spatial_report.Rmd` now calculates distance-depen
 ```yaml
 spatial_structure:
   replicate_level: donor       # donor | roi | pixel
-  inference: biological        # biological | selected_units | none
+  inference: biological        # biological | selected_units (p_values decides whether p-values are shown)
 ```
 
 | View | Point / estimand | Biological inference |
@@ -66,15 +66,15 @@ Patch areas and densities use retained analysis-pixel footprints (`count × pitc
 
 ## Inference and outputs
 
-I and morphology contrasts use raw metric differences, without log-transforming I. Biological summaries give sections equal weight. Paired tests use the paired difference and t uncertainty. Unpaired models optionally adjust for sex and use HC3 covariance with residual degrees of freedom. Small-n intervals, especially the three human pairs, require strong distributional assumptions. Higher signal-to-noise after treatment can change apparent order even when simple intensity scaling alone would leave I invariant.
+I and morphology contrasts use raw metric differences, without log-transforming I. Biological summaries give sections equal weight. Paired tests use the paired difference and t uncertainty. Unpaired models optionally adjust for sex and use HC3 covariance with residual degrees of freedom. Small-n intervals, as with a few donors or animals, require strong distributional assumptions. Higher signal-to-noise after treatment can change apparent order even when simple intensity scaling alone would leave I invariant.
 
-The primary BH family covers metabolites at the declared primary distance; a profile family covers every metabolite × distance and a secondary family covers other metrics. No pixel-level spatial p-values are generated. Missing biological IDs, inconsistent metadata, unverified mask/physical scale or unequal pixel support suppress inferential p-values and intervals. The verification flags are records of actual QC, not a substitute for performing it.
+The primary BH family covers metabolites at the declared primary distance; a profile family covers every metabolite × distance and a secondary family covers other metrics. No pixel-level spatial p-values are generated. In launcher reports, `p_values` in the stats-report YAML decides whether p-values and intervals are shown; it replaces the mask and physical-scale gates, so `p_values: true` is not a QC statement. Missing biological IDs, inconsistent metadata or unequal pixel support still suppress p-values and intervals. Direct calls of the helper without `p_values` also require `input_mask_verified` and `physical_scale_verified`. The verification flags are records of actual QC, not a substitute for performing it.
 
 Derived CSVs and an RDS cache go to `spatial_structure.output_dir/<hash>/`, defaulting under the report output folder. The cache key includes pixel-input SHA256, feature list, metadata, settings and helper-code SHA256. Exported tables are `profiles`, `metrics`, `biological_values`, `contrasts`, `qc`, and `selected_units`; provenance records R/package versions and the settings. The pixel CSV and on-screen points can be thinned deterministically for size; calculations and tests always use all finite selected units. Set display/export limits to null to include every point.
 
 Pixel view retains all selected local contributions in memory. For large cohorts, run a limited metabolite subset per batch if needed; display/export thinning does not reduce the calculation population or its memory requirement. Donor and ROI views avoid storing every pixel contribution.
 
-Set `sections.spatial_structure_only: true` for a focused HTML ending after this chapter; false keeps all later report chapters. Select `plot_features` and `map_features` for readability; all detected metabolites are still calculated and exported. The 24 November human preview deliberately reads old exports with inference disabled and unverified QC flags. It is not a production rerun on corrected masks.
+Set `sections.spatial_structure_only: true` for a focused HTML ending after this chapter; false keeps all later report chapters. Select `plot_features` and `map_features` for readability; all detected metabolites are still calculated and exported.
 
 Tests: `Rscript tests/test_spatial_structure.R` verifies explicit distance weights, missing pixels, patch geometry, physical downsampling, treatment statistics, replicate modes, eligibility gates and plot rendering. R packages: dplyr, tidyr, ggplot2, digest, Matrix, jsonlite; the enclosing report retains its existing dependencies.
 

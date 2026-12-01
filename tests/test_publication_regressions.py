@@ -116,6 +116,30 @@ class IdentityGeometryTests(unittest.TestCase):
         table=pd.DataFrame({'sample':['A'],'x':[0.],'y':[0.],'v':[1.]},index=['p'])
         with self.assertRaises(ValueError):self.h['merge_pixel_tables']([('neg',table),('pos',table)])
 
+    def test_merge_qc_reports_coverage_and_footprint_shift(self):
+        # 12x12 primary lattice; a finer secondary (half pitch) whose signal footprint is the
+        # primary's tissue block shifted by one primary pixel in x: the check must find (1, 0).
+        g=np.array([(x,y) for x in range(12) for y in range(12)],float)
+        tissue=(g[:,0]>=3)&(g[:,0]<9)&(g[:,1]>=3)&(g[:,1]<9)
+        prim=pd.DataFrame({'sample':'A','x':g[:,0],'y':g[:,1],'_xt':g[:,0],'_yt':g[:,1],'neg':tissue*1.},
+                          index=[f'p{i}' for i in range(len(g))])
+        f=np.array([(x,y) for x in np.arange(0,12,.5) for y in np.arange(0,12,.5)],float)
+        ftissue=(f[:,0]>=4)&(f[:,0]<10)&(f[:,1]>=3)&(f[:,1]<9)
+        sec=pd.DataFrame({'sample':'A','x':f[:,0]*2,'y':f[:,1]*2,'_xt':f[:,0],'_yt':f[:,1],'pos':ftissue*1.},
+                         index=[f's{i}' for i in range(len(f))])
+        qc=[]
+        out=self.h['merge_pixel_tables']([('neg',prim),('pos',sec)],join='left',qc=qc)
+        self.assertEqual(len(out),len(prim)); self.assertEqual(len(qc),1)
+        r=qc[0]
+        self.assertAlmostEqual(r['pixels_per_primary_pixel'],4.0,delta=0.6)
+        self.assertGreater(r['primary_covered_fraction'],0.9)
+        self.assertEqual((r['shift_dx_px'],r['shift_dy_px']),(1,0))
+        self.assertGreater(r['overlap_best'],r['overlap_at_zero'])
+        # registered footprints peak at zero shift
+        ix=np.arange(5).repeat(5); iy=np.tile(np.arange(5),5); a=(ix>0)&(iy>0)
+        self.assertEqual({k:v for k,v in self.h['merge_shift_check'](ix,iy,a,a).items() if k.startswith('shift')},
+                         {'shift_dx_px':0,'shift_dy_px':0})
+
     def test_gene_zero_panel_cells_are_counted(self):
         # Four pixel centres; two cells in first pixel, one has a zero-count panel.
         from scipy.sparse import csr_matrix
